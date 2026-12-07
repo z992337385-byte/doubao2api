@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Doubao2API</title>
+  <link rel="icon" type="image/x-icon" href="/static/favicon.ico" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-bar">
+        <div class="brand-left">
+          <span class="brand-logo" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+              <circle cx="9" cy="10" r="1.5" fill="currentColor"></circle>
+              <path d="M21 15l-4.5-4.5L7 20"></path>
+            </svg>
+          </span>
+          <span class="brand-title">Doubao2API</span>
+        </div>
+        <div class="brand-actions">
+          <button class="icon-btn" id="btn-theme" title="切换深色 / 浅色外观">
+            <svg id="icon-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button class="icon-btn" id="btn-copy-console" title="复制本地控制台地址">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="sidebar-nav">
+        <button class="nav-item" data-tab="logs">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>
+            <span>日志</span>
+          </span>
+        </button>
+        <button class="nav-item active" data-tab="account">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+            <span>账户</span>
+          </span>
+        </button>
+        <button class="nav-item" data-tab="access">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span>接入</span>
+          </span>
+        </button>
+        <button class="nav-item" data-tab="models">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+            <span>模型目录</span>
+          </span>
+        </button>
+        <button class="nav-item" data-tab="requests">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>冷却与请求</span>
+          </span>
+          <span class="nav-badge" id="nav-req-badge" style="display:none;">0</span>
+        </button>
+        <button class="nav-item" data-tab="usage">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+            <span>用量</span>
+          </span>
+        </button>
+        <button class="nav-item" data-tab="config">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>服务配置</span>
+          </span>
+        </button>
+        <button class="nav-item" data-tab="playground">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>API 试用</span>
+          </span>
+        </button>
+        <button class="nav-item" data-tab="version">
+          <span class="nav-item-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+            <span>版本</span>
+          </span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-row">
+          <span class="status-text" id="sb-status-text">检测中…</span>
+          <span class="version-tag" id="sb-version">v0.2.0</span>
+        </div>
+        <div class="status-sub" id="sb-status-sub">正在连接本地服务</div>
+        <div class="footer-btns">
+          <button class="btn btn-danger btn-full" id="btn-worker-toggle">停止服务</button>
+          <button class="btn" id="btn-worker-restart" title="重启浏览器工作进程" style="padding:0 10px;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Right Main Area -->
+    <main class="main-area">
+
+      <!-- 1. 日志 -->
+      <section class="view-pane" id="view-logs">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">运行日志</h1>
+            <p class="page-subtitle">实时查看 HTTP 服务、内置浏览器与每次生图/对话的执行详情</p>
+          </div>
+          <div class="header-actions">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
+              <input type="checkbox" id="log-autoscroll" checked /> 自动滚到底部
+            </label>
+            <button class="btn" id="btn-logs-clear">清空显示</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <div class="filter-row">
+            <input class="input search-input" id="log-search" placeholder="搜索提示词、请求编号或报错关键字…" />
+            <select class="select" id="log-level">
+              <option value="ALL">全部级别</option>
+              <option value="INFO">INFO 正常</option>
+              <option value="WARN">WARN 提醒</option>
+              <option value="ERROR">ERROR 错误</option>
+            </select>
+            <select class="select" id="log-source">
+              <option value="all">全部来源</option>
+              <option value="request">request 请求</option>
+              <option value="worker">worker 浏览器</option>
+              <option value="session">session 登录态</option>
+              <option value="server">server 服务</option>
+            </select>
+          </div>
+          <div class="log-box" id="log-container"></div>
+        </div>
+      </section>
+
+      <!-- 2. 账户 -->
+      <section class="view-pane active" id="view-account">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">账户与登录</h1>
+            <p class="page-subtitle">管理豆包登录状态、浏览器设备身份与标签页可用性</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="btn-acc-refresh-state">↻ 刷新状态</button>
+            <button class="btn btn-primary" id="btn-acc-menu-trigger">+ 更新账户 ▾</button>
+            <div class="dropdown-menu" id="acc-dropdown">
+              <button class="dropdown-item" id="btn-acc-extract">⚡ 从豆包桌面客户端提取</button>
+              <button class="dropdown-item" id="btn-acc-import-open">📋 手动粘贴 Cookie / JSON</button>
+            </div>
+          </div>
+        </header>
+        <div class="page-body">
+          <div id="acc-boot-banner"></div>
+          <div class="filter-row">
+            <input class="input search-input" id="acc-filter" placeholder="搜索会话标识、来源或标签页状态" />
+            <select class="select" id="acc-status-filter">
+              <option value="all">全部状态</option>
+              <option value="ready">就绪</option>
+              <option value="warn">异常 / 待登录</option>
+            </select>
+          </div>
+          <div class="info-strip" id="acc-info-strip">
+            <span>运行通道</span>
+            <span class="amber-pill" id="acc-channel-pill">正在读取浏览器状态…</span>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span id="acc-count-title">账户状态</span>
+              <span class="muted" id="acc-session-file"></span>
+            </div>
+            <table class="table">
+              <tbody id="acc-table-body"></tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span>内置浏览器并发标签页（每个标签页独立隔离对话，并发数 = 标签页数）</span>
+              <span class="muted" id="acc-tabs-summary"></span>
+            </div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>标签页</th>
+                  <th>设备指纹身份 (device_id / fp)</th>
+                  <th>已处理轮次</th>
+                  <th>当前状态</th>
+                  <th style="text-align:right;">当前任务</th>
+                </tr>
+              </thead>
+              <tbody id="acc-slots-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 接入 -->
+      <section class="view-pane" id="view-access">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">接口接入指南</h1>
+            <p class="page-subtitle">标准 OpenAI 兼容接口地址、密钥状态及一键复制调用示例</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" data-goto="playground">前往 API 试用 →</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">OpenAI Base URL（填在客户端的 API 地址）</div>
+              <div class="mono" style="font-size:14.5px;font-weight:700;word-break:break-all;" id="acc-v1-url">http://127.0.0.1:2077/v1</div>
+              <div class="kpi-foot"><button class="btn btn-sm" style="margin-top:6px;" id="btn-copy-v1">复制 /v1 地址</button></div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">生图接口 Endpoint</div>
+              <div class="mono" style="font-size:13.5px;font-weight:600;word-break:break-all;" id="acc-img-url">/v1/images/generations</div>
+              <div class="kpi-foot">支持 Seedream 5.5~4.0 及 work 积分模式</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">API Key 鉴权状态</div>
+              <div style="font-size:15px;font-weight:700;" id="acc-key-status">未启用鉴权</div>
+              <div class="kpi-foot" id="acc-key-hint">客户端随便填任意字符（如 sk-doubao）即可</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="tab-strip" id="snippet-tabs">
+              <button class="sub-tab active" data-snip="client">客户端配置填写</button>
+              <button class="sub-tab" data-snip="curl-img">cURL 生图（指定模型与比例）</button>
+              <button class="sub-tab" data-snip="curl-work">cURL 积分模式生图</button>
+              <button class="sub-tab" data-snip="python">Python OpenAI SDK</button>
+            </div>
+            <div style="position:relative;">
+              <button class="btn btn-sm" id="btn-copy-snippet" style="position:absolute;right:12px;top:10px;">复制内容</button>
+              <pre class="code-pre" id="snippet-box"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 模型目录 -->
+      <section class="view-pane" id="view-models">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">模型目录</h1>
+            <p class="page-subtitle">管理对外开放的模型、查看别名映射、切换默认生图模型与启停开关</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="btn-models-refresh">↻ 刷新列表</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <div class="filter-row">
+            <input class="input search-input" id="models-search" placeholder="搜索模型 ID、豆包后端名或别名…" />
+            <select class="select" id="models-kind">
+              <option value="all">全部类别</option>
+              <option value="image">Seedream 生图（每日免费额度）</option>
+              <option value="work">工作模式生图（消耗积分）</option>
+              <option value="chat">对话模型</option>
+            </select>
+          </div>
+          <div class="card">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>模型 ID 与别名</th>
+                  <th>豆包实际后端</th>
+                  <th>额度类型</th>
+                  <th>累计调用 / 平均耗时</th>
+                  <th style="text-align:right;">默认 / 启用</th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 冷却与请求 -->
+      <section class="view-pane" id="view-requests">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">冷却与请求</h1>
+            <p class="page-subtitle">查看风控冷却倒计时、正在排队/生成的实时任务与最近请求明细</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="btn-req-clear-history">清空历史记录</button>
+            <button class="btn btn-primary" id="btn-req-refresh">↻ 立即刷新</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <div id="cooldown-card-wrap"></div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">正在执行 / 排队中</div>
+              <div class="kpi-value" id="req-kpi-active">0 / 0</div>
+              <div class="kpi-foot" id="req-kpi-tabs">标签页加载中</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">风控触发次数</div>
+              <div class="kpi-value" id="req-kpi-cdhits">0</div>
+              <div class="kpi-foot">触发 710022004 时自动暂停保护账号</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">浏览器崩溃自动恢复</div>
+              <div class="kpi-value" id="req-kpi-restarts">0 次</div>
+              <div class="kpi-foot" id="req-kpi-uptime">运行时长 0s</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span>正在执行的请求</span>
+              <span class="muted" id="active-req-count">0 条</span>
+            </div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>请求 ID</th>
+                  <th>类型 / 模型</th>
+                  <th>比例</th>
+                  <th>提示词摘要</th>
+                  <th style="text-align:right;">已用耗时</th>
+                </tr>
+              </thead>
+              <tbody id="active-req-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span>最近请求记录（自动保存最近 150 条）</span>
+            </div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>时间 / ID</th>
+                  <th>模型与比例</th>
+                  <th>发送通道</th>
+                  <th>状态</th>
+                  <th>耗时 / 结果</th>
+                  <th>提示词或错误信息</th>
+                </tr>
+              </thead>
+              <tbody id="recent-req-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. 用量 -->
+      <section class="view-pane" id="view-usage">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">用量统计</h1>
+            <p class="page-subtitle">按天与按模型统计调用次数、出图张数及工作模式积分消耗估算</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="btn-usage-reset">重置统计</button>
+            <button class="btn btn-primary" id="btn-usage-refresh">↻ 刷新数据</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">今日请求（成功 / 总计）</div>
+              <div class="kpi-value" id="u-today-req">0 / 0</div>
+              <div class="kpi-foot" id="u-total-req">累计总请求 0 次</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">免费额度生图（今日 / 累计）</div>
+              <div class="kpi-value" id="u-free-img">0 / 0 张</div>
+              <div class="kpi-foot">走豆包每日免费生图额度</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">工作模式预估消耗积分</div>
+              <div class="kpi-value" id="u-credits">0.0</div>
+              <div class="kpi-foot" id="u-credits-foot">今日 0.0 积分 · 累计积分生图 0 张</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">总成功率 / 平均耗时</div>
+              <div class="kpi-value" id="u-rate">100%</div>
+              <div class="kpi-foot" id="u-latency">平均耗时 0.0 秒</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span>近 14 天调用趋势</span>
+              <span class="muted" style="font-weight:400;font-size:12px;">
+                <span style="color:#1664ff;">■</span> 免费生图 &nbsp;
+                <span style="color:#f59e0b;">■</span> 积分生图 &nbsp;
+                <span style="color:#10b981;">■</span> 对话 &nbsp;
+                <span style="color:#ef4444;">■</span> 失败
+              </span>
+            </div>
+            <div class="card-body">
+              <div class="chart-wrap" id="usage-chart"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><span>按模型统计明细</span></div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>模型</th>
+                  <th>总请求</th>
+                  <th>成功 / 失败</th>
+                  <th>生成图片</th>
+                  <th>预估积分</th>
+                  <th style="text-align:right;">平均耗时</th>
+                </tr>
+              </thead>
+              <tbody id="usage-models-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. 服务配置 -->
+      <section class="view-pane" id="view-config">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">服务配置</h1>
+            <p class="page-subtitle">所有设置保存在项目目录的 config.json 中，随时可改</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="btn-cfg-reload">还原已存配置</button>
+            <button class="btn btn-primary" id="btn-cfg-save">保存配置</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <div id="cfg-banner"></div>
+
+          <div class="card">
+            <div class="card-header"><span>网络与访问安全</span></div>
+            <div class="card-body form-grid">
+              <div class="field">
+                <label for="cfg-host">监听地址 (Host)</label>
+                <input class="input mono" id="cfg-host" placeholder="127.0.0.1" />
+                <span class="field-hint">仅本机用填 127.0.0.1；开放给局域网填 0.0.0.0（修改后需重启软件）</span>
+              </div>
+              <div class="field">
+                <label for="cfg-port">监听端口 (Port)</label>
+                <input class="input mono" type="number" id="cfg-port" min="1" max="65535" />
+                <span class="field-hint">默认 2077（修改后需重启软件）</span>
+              </div>
+              <div class="field">
+                <label for="cfg-apikey">接口访问密钥 (API Key)</label>
+                <div style="display:flex;gap:6px;">
+                  <input class="input mono" style="flex:1;" id="cfg-apikey" placeholder="留空表示不校验密钥" />
+                  <button class="btn btn-sm" type="button" id="btn-gen-key" style="height:34px;">随机生成</button>
+                </div>
+                <span class="field-hint">设置后，调用 /v1/* 必须带 Authorization: Bearer 密钥</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><span>浏览器并发与请求通道</span></div>
+            <div class="card-body form-grid">
+              <div class="field">
+                <label for="cfg-pages">并发标签页数量 (1~6)</label>
+                <input class="input" type="number" id="cfg-pages" min="1" max="6" />
+                <span class="field-hint">同时最多处理几张图，建议 2~3（修改后重启浏览器生效）</span>
+              </div>
+              <div class="field">
+                <label for="cfg-transport">请求发送通道</label>
+                <select class="select" id="cfg-transport">
+                  <option value="auto">自动推荐 (auto)：页面内直连切换模型比例 + 失败自动兜底</option>
+                  <option value="fetch">仅页面内直连 (fetch)：速度快、严格指定模型和比例</option>
+                  <option value="ui">仅模拟网页输入 (ui)：全程打字发送</option>
+                </select>
+                <span class="field-hint">保存后立即生效，无需重启</span>
+              </div>
+              <div class="field">
+                <label>无头静默运行（隐藏浏览器窗口）</label>
+                <div style="display:flex;align-items:center;gap:10px;height:34px;">
+                  <label class="switch"><input type="checkbox" id="cfg-headless" /><span class="slider"></span></label>
+                  <span class="field-hint">关闭后重启浏览器即可看到真实豆包网页窗口，方便排错</span>
+                </div>
+              </div>
+              <div class="field">
+                <label>浏览器崩溃自动重启恢复</label>
+                <div style="display:flex;align-items:center;gap:10px;height:34px;">
+                  <label class="switch"><input type="checkbox" id="cfg-autorestart" /><span class="slider"></span></label>
+                  <span class="field-hint">浏览器意外退出时自动拉起，不再一直卡在 503</span>
+                </div>
+              </div>
+              <div class="field">
+                <label>跑图复用固定对话（不每次新建对话）</label>
+                <div style="display:flex;align-items:center;gap:10px;height:34px;">
+                  <label class="switch"><input type="checkbox" id="cfg-reuse-conv" /><span class="slider"></span></label>
+                  <span class="field-hint">开启后每个标签页固定在 1 个对话里连续出图（2 个标签页 = 固定 2 个对话），工作模式省去切页耗时且不刷屏历史记录（保存后立即生效）</span>
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfg-reuse-max-turns">单对话自动轮换轮次（0 = 不自动新开）</label>
+                <input class="input" type="number" id="cfg-reuse-max-turns" min="0" max="200" />
+                <span class="field-hint">同一对话连续画满指定次数后自动新开对话，防止历史太长变慢或串画风（默认 20，立即生效）</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><span>默认模型、超时与风控冷却</span></div>
+            <div class="card-body form-grid">
+              <div class="field">
+                <label for="cfg-def-model">默认生图模型</label>
+                <select class="select" id="cfg-def-model">
+                  <option value="seedream-5.5">seedream-5.5 (Seedream 5.5)</option>
+                  <option value="seedream-5.0-pro">seedream-5.0-pro (Seedream 5.0 Pro)</option>
+                  <option value="seedream-5.0-flash">seedream-5.0-flash (Seedream 5.0 Flash)</option>
+                  <option value="seedream-4.5">seedream-4.5 (Seedream 4.5)</option>
+                  <option value="seedream-4.0">seedream-4.0 (Seedream 4.0)</option>
+                  <option value="work">work（工作模式积分生图）</option>
+                </select>
+                <span class="field-hint">当调用方没传 model 字段时使用的模型</span>
+              </div>
+              <div class="field">
+                <label for="cfg-force-ratio">画面比例覆盖（强制出图比例）</label>
+                <select class="select" id="cfg-force-ratio">
+                  <option value="">跟随调用方请求（不覆盖）</option>
+                  <option value="3:4">3:4 竖图（适合阅读页 / 竖版漫画，画面显大）</option>
+                  <option value="2:3">2:3 竖图（长竖版漫画）</option>
+                  <option value="9:16">9:16 手机竖屏</option>
+                  <option value="1:1">1:1 方形</option>
+                  <option value="4:3">4:3 标准横图</option>
+                  <option value="3:2">3:2 摄影横图</option>
+                  <option value="16:9">16:9 宽屏横图</option>
+                  <option value="21:9">21:9 超宽电影屏</option>
+                  <option value="auto">auto（由豆包自动决定）</option>
+                </select>
+                <span class="field-hint">设置后无论发请求那边传什么 size，统一按该比例出图（保存后立即生效，无需重启）</span>
+              </div>
+              <div class="field">
+                <label for="cfg-effort">工作模式默认推理强度</label>
+                <select class="select" id="cfg-effort">
+                  <option value="low">low 低档（最快，约 30 秒，画质相同）</option>
+                  <option value="medium">medium 中档（约 54 秒）</option>
+                  <option value="high">high 高档</option>
+                  <option value="extra_high">extra_high 极高档</option>
+                  <option value="max">max 最高档</option>
+                </select>
+                <span class="field-hint">仅对 model="work" 积分生图生效</span>
+              </div>
+              <div class="field">
+                <label for="cfg-img-timeout">生图超时时间（秒）</label>
+                <input class="input" type="number" id="cfg-img-timeout" min="30" max="900" />
+                <span class="field-hint">默认 240 秒</span>
+              </div>
+              <div class="field">
+                <label for="cfg-chat-timeout">对话超时时间（秒）</label>
+                <input class="input" type="number" id="cfg-chat-timeout" min="30" max="900" />
+                <span class="field-hint">默认 240 秒</span>
+              </div>
+              <div class="field">
+                <label for="cfg-cooldown">触发风控后冷却秒数</label>
+                <input class="input" type="number" id="cfg-cooldown" min="0" max="3600" />
+                <span class="field-hint">遇到滑块/限流时暂停多久再放行新请求（默认 120 秒）</span>
+              </div>
+              <div class="field">
+                <label for="cfg-credit-unit">工作模式单次积分估算值</label>
+                <input class="input" type="number" step="0.01" id="cfg-credit-unit" />
+                <span class="field-hint">用于“用量”页估算积分开销（实测约 12.71 积分/次）</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. API 试用 -->
+      <section class="view-pane" id="view-playground">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">API 试用</h1>
+            <p class="page-subtitle">直接在界面里测试生图模型、画面比例切换与实时流式对话</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn active" id="pg-mode-img">🎨 在线生图</button>
+            <button class="btn" id="pg-mode-chat">💬 流式对话</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <!-- Image Playground -->
+          <div id="pg-pane-img" class="pg-layout">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header"><span>生图参数</span></div>
+              <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
+                <div class="field">
+                  <label for="pg-img-model">生图模型</label>
+                  <select class="select" id="pg-img-model">
+                    <option value="seedream-5.5">Seedream 5.5（推荐旗舰）</option>
+                    <option value="seedream-5.0-pro">Seedream 5.0 Pro</option>
+                    <option value="seedream-5.0-flash">Seedream 5.0 Flash（快速）</option>
+                    <option value="seedream-4.5">Seedream 4.5</option>
+                    <option value="seedream-4.0">Seedream 4.0</option>
+                    <option value="work">工作模式（消耗积分，不占免费额度）</option>
+                  </select>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                  <div class="field">
+                    <label for="pg-img-size">画面比例 (size)</label>
+                    <select class="select" id="pg-img-size">
+                      <option value="auto">自动 (auto)</option>
+                      <option value="1:1">1:1 方形</option>
+                      <option value="16:9">16:9 横屏宽画幅</option>
+                      <option value="9:16">9:16 竖屏手机壁纸</option>
+                      <option value="4:3">4:3 标准横图</option>
+                      <option value="3:4">3:4 标准竖图</option>
+                      <option value="3:2">3:2 摄影横图</option>
+                      <option value="2:3">2:3 摄影竖图</option>
+                      <option value="21:9">21:9 电影超宽屏</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="pg-img-n">返回张数 (n)</label>
+                    <select class="select" id="pg-img-n">
+                      <option value="1">1 张</option>
+                      <option value="2">2 张</option>
+                      <option value="3">3 张</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field" id="pg-effort-wrap" style="display:none;">
+                  <label for="pg-img-effort">工作模式推理强度</label>
+                  <select class="select" id="pg-img-effort">
+                    <option value="low">low 低档（最快 ~30s）</option>
+                    <option value="medium">medium 中档（~54s）</option>
+                    <option value="high">high 高档</option>
+                    <option value="extra_high">extra_high 极高档</option>
+                    <option value="max">max 最高档</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="pg-img-prompt">画面提示词 (Prompt)</label>
+                  <textarea class="textarea" id="pg-img-prompt" rows="4" placeholder="描述你想生成的画面，越具体越好…">一只戴着飞行员护目镜的柴犬坐在复古摩托跨斗里，日落海滨公路，金色逆光，电影级写实摄影</textarea>
+                </div>
+                <div class="chip-row">
+                  <button class="chip" type="button" data-sample="赛博朋克雨夜重庆洪崖洞，霓虹倒影，超广角电影画面，细节丰富">雨夜霓虹洪崖洞</button>
+                  <button class="chip" type="button" data-sample="水墨国风插画，白鹤掠过云雾缭绕的青绿群山，留白意境">国风青绿山水</button>
+                  <button class="chip" type="button" data-sample="微距摄影，晶莹露珠停留在盛开的蓝色绣球花瓣上，晨光散景">微距露珠绣球花</button>
+                </div>
+                <button class="btn btn-primary" id="btn-pg-draw" style="height:38px;font-size:14px;">开始生成图片</button>
+              </div>
+            </div>
+
+            <div class="card" style="margin-bottom:0;min-height:380px;">
+              <div class="card-header">
+                <span>生成结果预览</span>
+                <span class="muted" id="pg-img-timer">准备就绪</span>
+              </div>
+              <div class="card-body" id="pg-img-result">
+                <div class="muted" style="padding:60px 20px;text-align:center;">
+                  在左侧选好模型和比例后点击“开始生成图片”，生成的图片会直接显示在这里（点击图片可放大查看原图或保存）。
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Chat Playground -->
+          <div id="pg-pane-chat" style="display:none;">
+            <div class="card">
+              <div class="card-header">
+                <div style="display:flex;align-items:center;gap:10px;">
+                  <span>对话模型</span>
+                  <select class="select" id="pg-chat-model" style="height:28px;">
+                    <option value="doubao">doubao</option>
+                    <option value="doubao-pro">doubao-pro</option>
+                    <option value="doubao-2.1-pro">doubao-2.1-pro</option>
+                  </select>
+                </div>
+                <button class="btn btn-sm" id="btn-pg-chat-clear">清空对话</button>
+              </div>
+              <div class="chat-box" id="pg-chat-box">
+                <div class="chat-msg assistant">你好！这里可以直接测试 `/v1/chat/completions` 的实时流式输出。发一句话试试吧。</div>
+              </div>
+              <div style="padding:12px;border-top:1px solid var(--border);display:flex;gap:8px;">
+                <input class="input" id="pg-chat-input" style="flex:1;" placeholder="输入消息并按回车发送…" />
+                <button class="btn btn-primary" id="btn-pg-chat-send">发送</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. 版本 -->
+      <section class="view-pane" id="view-version">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">版本与环境</h1>
+            <p class="page-subtitle">当前软件版本、运行目录与功能说明</p>
+          </div>
+        </header>
+        <div class="page-body">
+          <div class="card">
+            <div class="card-header"><span>关于 Doubao2API</span></div>
+            <div class="card-body" id="version-info-box">加载中…</div>
+          </div>
+          <div class="card">
+            <div class="card-header"><span>v0.2.0 更新亮点</span></div>
+            <div class="card-body" style="line-height:1.75;color:var(--text-secondary);">
+              <ul style="margin:0;padding-left:18px;">
+                <li><b>桌面端可视化控制台</b>：支持独立窗口与网页双模式，包含日志、账户、接入、模型目录、冷却与请求、用量、服务配置、API 试用全套功能。</li>
+                <li><b>修复模型与画面比例切换</b>：采用页面内直连（<code>fetch + chat_ability</code>）发送生图请求，Seedream 5.5 / 5.0 Pro / 4.5 等模型与 16:9、9:16 等比例真正生效。</li>
+                <li><b>彻底隔离每次对话</b>：每次请求自动创建独立新会话，不同调用之间不再互相污染上下文。</li>
+                <li><b>安全提取登录态</b>：仅清理本次自己创建的单个卷影快照，不再误删系统还原点与其它备份快照；新增粘贴 Cookie / JSON 导入。</li>
+                <li><b>稳定性与真实流式</b>：新增浏览器崩溃自动恢复、风控冷却倒计时保护、对话接口真实逐字流式返回及数据持久化。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Cookie Import Modal -->
+  <div class="modal-backdrop" id="modal-import">
+    <div class="modal">
+      <div class="modal-header">
+        <span>手动粘贴导入豆包 Cookie</span>
+        <button class="ghost-icon-btn" id="btn-import-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0;font-size:12.5px;line-height:1.55;">
+          在浏览器打开 <code>www.doubao.com</code> 并登录后，可从开发者工具网络请求头复制整段 <code>Cookie: ...</code> 字符串，或粘贴 Cookie 插件导出的 JSON 数组（需包含 <code>sessionid</code>）：
+        </p>
+        <textarea class="textarea mono" id="import-cookie-text" rows="7" style="width:100%;font-size:12px;" placeholder="sessionid=xxxx; sid_guard=xxxx; ttwid=xxxx; ..."></textarea>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-import-cancel">取消</button>
+        <button class="btn btn-primary" id="btn-import-submit">保存并重启浏览器加载</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div class="modal-backdrop" id="modal-lightbox">
+    <div style="max-width:92vw;max-height:92vh;display:flex;flex-direction:column;align-items:center;gap:10px;">
+      <img id="lightbox-img" src="" alt="preview" style="max-width:90vw;max-height:84vh;border-radius:8px;box-shadow:var(--shadow-md);" />
+      <div style="display:flex;gap:10px;">
+        <a class="btn btn-primary" id="lightbox-download" download="doubao.png">下载原图</a>
+        <button class="btn" id="lightbox-close">关闭预览</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

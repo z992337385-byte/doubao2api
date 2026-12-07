@@ -1,0 +1,25 @@
+# Sensitive local credentials and runtime config
+session.json
+config.json
+*.cookie
+*.cookies
+.env
+.env.*
+
+# Runtime / browser / cache / build outputs
+camoufox/
+data/
+logs/
+dist/
+scratch/
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+
+# Local backups
+backup_before_ui_*/
+*.bak
+*.bak-*
+*.orig
+*.tmp
