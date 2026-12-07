@@ -22,6 +22,21 @@
 
 ## 快速开始
 
+### 0. 环境准备（首次使用）
+
+需要 **Windows + Python 3.10+**。
+
+- **方式 A（最省事：下载自带浏览器整合包）**：前往本仓库右侧 **Releases** 下载 `doubao2api-v0.2.0-windows-with-camoufox.zip` 并解压，然后安装 Python 依赖即可：
+  ```powershell
+  pip install -r requirements.txt
+  ```
+- **方式 B（从源码克隆）**：
+  ```powershell
+  pip install -r requirements.txt
+  python -m camoufox fetch
+  ```
+  > 若当前目录下存在 `camoufox\camoufox.exe`，程序会优先使用内置浏览器；若不存在，会自动回退使用 `camoufox` 默认安装的浏览器（首次运行未下载时会自动拉取）。
+
 ### 1. 启动桌面窗口版（推荐）
 
 - **方式一（无黑框纯桌面窗口）**：直接双击 **`启动桌面版.vbs`**

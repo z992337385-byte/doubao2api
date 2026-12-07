@@ -1229,6 +1229,16 @@ def admin_window_show():
 @app.get("/api/admin/version")
 def admin_version():
     camoufox_exe = os.path.join(HERE, "camoufox", "camoufox.exe")
+    camoufox_present = os.path.isfile(camoufox_exe)
+    if not camoufox_present:
+        try:
+            from camoufox.pkgman import launch_path
+            sys_exe = launch_path()
+            if sys_exe and os.path.isfile(sys_exe):
+                camoufox_exe = sys_exe
+                camoufox_present = True
+        except Exception:
+            pass
     return {
         "version": app_config.VERSION,
         "python": sys.version.split()[0],
@@ -1238,7 +1248,7 @@ def admin_version():
         "session_path": _state.get("session_path"),
         "log_dir": app_config.LOG_DIR,
         "data_dir": app_config.DATA_DIR,
-        "camoufox_present": os.path.isfile(camoufox_exe),
+        "camoufox_present": camoufox_present,
         "camoufox_path": camoufox_exe,
         "listen": _listen_info(),
     }

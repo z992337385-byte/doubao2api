@@ -935,8 +935,15 @@ class DoubaoWorker:
 
     def _boot_once(self) -> None:
         from camoufox.sync_api import Camoufox
-        if not os.path.isfile(self._exe):
-            raise FileNotFoundError("未找到内置浏览器: %s" % self._exe)
+        exe_path = self._exe if (self._exe and os.path.isfile(self._exe)) else None
+        if not exe_path:
+            self._log(
+                "未找到本地内置浏览器 (%s)，将自动使用系统 Camoufox（首次运行会自动下载，如失败请手动执行: python -m camoufox fetch）"
+                % self._exe
+            )
+        extra_kwargs: dict[str, Any] = {}
+        if exe_path:
+            extra_kwargs["executable_path"] = exe_path
         try:
             os.makedirs(self._user_data_dir, exist_ok=True)
         except OSError as exc:
@@ -958,10 +965,10 @@ class DoubaoWorker:
                     persistent_context=True,
                     user_data_dir=self._user_data_dir,
                     headless=self._headless,
-                    executable_path=self._exe,
                     geoip=False,
                     humanize=True,
                     locale="zh-CN",
+                    **extra_kwargs,
                 )
                 # persistent_context=True: __enter__ yields a BrowserContext, not
                 # a Browser. Tabs come from the context and share its profile.
@@ -981,8 +988,9 @@ class DoubaoWorker:
                 self._persistent = False
         if not self._persistent:
             self._playwright = Camoufox(headless=self._headless,
-                                        executable_path=self._exe, geoip=False,
-                                        humanize=True, locale="zh-CN")
+                                        geoip=False,
+                                        humanize=True, locale="zh-CN",
+                                        **extra_kwargs)
             self._browser = self._playwright.__enter__()
             self._context = self._browser.new_context()
         else:
