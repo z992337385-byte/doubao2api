@@ -1304,6 +1304,85 @@ def _github_releases_url() -> str:
     return f"https://github.com/{app_config.GITHUB_REPO}/releases"
 
 
+def _html_to_markdown_text(raw_html: str) -> str:
+    """Convert simple GitHub Atom release HTML content into readable Markdown."""
+    import html as _html
+    text = raw_html or ""
+    text = re.sub(r"(?is)<h[1-6][^>]*>(.*?)</h[1-6]>", r"\n### \1\n", text)
+    text = re.sub(r"(?is)<li[^>]*>(.*?)</li>", r"\n- \1", text)
+    text = re.sub(r"(?is)<code[^>]*>(.*?)</code>", r"`\1`", text)
+    text = re.sub(r"(?is)<(strong|b)[^>]*>(.*?)</\1>", r"**\2**", text)
+    text = re.sub(r"(?is)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?is)</p>", "\n\n", text)
+    text = re.sub(r"(?is)<[^>]+>", "", text)
+    text = _html.unescape(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _fetch_github_release_from_atom(client: httpx.Client, headers: dict[str, str],
+                                    fallback_url: str, checked_ts: int) -> dict[str, Any] | None:
+    """Fallback to GitHub's public releases.atom feed when api.github.com is rate-limited."""
+    import xml.etree.ElementTree as ET
+    atom_url = f"https://github.com/{app_config.GITHUB_REPO}/releases.atom"
+    resp = client.get(atom_url, headers={"User-Agent": headers.get("User-Agent", "Doubao2API")})
+    if resp.status_code != 200:
+        return None
+    root = ET.fromstring(resp.text)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    entry = root.find("a:entry", ns)
+    if entry is None:
+        return None
+    link_el = entry.find("a:link", ns)
+    release_url = (link_el.attrib.get("href") if link_el is not None else "") or fallback_url
+    tag_name = ""
+    m = re.search(r"/releases/tag/([^/?#]+)$", release_url)
+    if m:
+        tag_name = m.group(1).strip()
+    if not tag_name:
+        id_text = (entry.findtext("a:id", "", ns) or "").strip()
+        if "/" in id_text:
+            tag_name = id_text.rsplit("/", 1)[-1].strip()
+    latest_ver = _normalize_version_str(tag_name)
+    if not latest_ver:
+        return None
+    release_name = (entry.findtext("a:title", "", ns) or tag_name).strip()
+    published_at = (entry.findtext("a:updated", "", ns) or "").strip()
+    raw_content = entry.findtext("a:content", "", ns) or ""
+    release_notes = _html_to_markdown_text(raw_content)
+
+    # Best-effort parse release assets from GitHub expanded_assets fragment (no API quota cost)
+    assets: list[dict[str, Any]] = []
+    try:
+        ea_url = f"https://github.com/{app_config.GITHUB_REPO}/releases/expanded_assets/{tag_name}"
+        ea_resp = client.get(ea_url, headers={"User-Agent": headers.get("User-Agent", "Doubao2API")})
+        if ea_resp.status_code == 200:
+            for href in re.findall(r'href="(/[^"]+/releases/download/[^"]+\.zip)"', ea_resp.text):
+                name = href.rsplit("/", 1)[-1]
+                assets.append({
+                    "name": name,
+                    "size": 0,
+                    "download_url": f"https://github.com{href}",
+                })
+    except Exception:
+        pass
+
+    has_update = compare_versions(app_config.VERSION, latest_ver) < 0
+    return {
+        "ok": True,
+        "current_version": app_config.VERSION,
+        "latest_version": latest_ver,
+        "has_update": has_update,
+        "release_name": release_name,
+        "release_notes": release_notes,
+        "release_url": release_url,
+        "published_at": published_at,
+        "assets": assets,
+        "checked_at": checked_ts,
+        "error": "",
+    }
+
+
 def check_github_update(force: bool = False) -> dict[str, Any]:
     """Check latest GitHub Release with a thread-safe 30-minute in-memory cache."""
     now = time.time()
@@ -1331,43 +1410,45 @@ def check_github_update(force: bool = False) -> dict[str, Any]:
     try:
         with httpx.Client(timeout=8.0, follow_redirects=True) as client:
             resp = client.get(api_url, headers=headers)
-        if resp.status_code == 200:
-            data = resp.json()
-            tag_name = str(data.get("tag_name") or "").strip()
-            latest_ver = _normalize_version_str(tag_name)
-            release_name = str(data.get("name") or tag_name or "").strip()
-            release_notes = str(data.get("body") or "")
-            release_url = str(data.get("html_url") or fallback_url).strip() or fallback_url
-            published_at = str(data.get("published_at") or "")
-            assets: list[dict[str, Any]] = []
-            for item in (data.get("assets") or []):
-                if not isinstance(item, dict):
-                    continue
-                assets.append({
-                    "name": str(item.get("name") or ""),
-                    "size": int(item.get("size") or 0),
-                    "download_url": str(item.get("browser_download_url") or ""),
-                })
-            has_update = bool(latest_ver) and compare_versions(app_config.VERSION, latest_ver) < 0
-            payload = {
-                "ok": True,
-                "current_version": app_config.VERSION,
-                "latest_version": latest_ver,
-                "has_update": has_update,
-                "release_name": release_name,
-                "release_notes": release_notes,
-                "release_url": release_url,
-                "published_at": published_at,
-                "assets": assets,
-                "checked_at": checked_ts,
-                "error": "",
-            }
-        elif resp.status_code == 404:
-            error_msg = "GitHub 仓库暂未发布正式发行版本"
-        elif resp.status_code in (403, 429):
-            error_msg = "GitHub API 请求受限，请稍后再试"
-        else:
-            error_msg = f"检查更新失败（GitHub 返回 HTTP {resp.status_code}）"
+            if resp.status_code == 200:
+                data = resp.json()
+                tag_name = str(data.get("tag_name") or "").strip()
+                latest_ver = _normalize_version_str(tag_name)
+                release_name = str(data.get("name") or tag_name or "").strip()
+                release_notes = str(data.get("body") or "")
+                release_url = str(data.get("html_url") or fallback_url).strip() or fallback_url
+                published_at = str(data.get("published_at") or "")
+                assets: list[dict[str, Any]] = []
+                for item in (data.get("assets") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    assets.append({
+                        "name": str(item.get("name") or ""),
+                        "size": int(item.get("size") or 0),
+                        "download_url": str(item.get("browser_download_url") or ""),
+                    })
+                has_update = bool(latest_ver) and compare_versions(app_config.VERSION, latest_ver) < 0
+                payload = {
+                    "ok": True,
+                    "current_version": app_config.VERSION,
+                    "latest_version": latest_ver,
+                    "has_update": has_update,
+                    "release_name": release_name,
+                    "release_notes": release_notes,
+                    "release_url": release_url,
+                    "published_at": published_at,
+                    "assets": assets,
+                    "checked_at": checked_ts,
+                    "error": "",
+                }
+            elif resp.status_code in (403, 429):
+                payload = _fetch_github_release_from_atom(client, headers, fallback_url, checked_ts)
+                if payload is None:
+                    error_msg = "GitHub API 请求受限，请稍后再试"
+            elif resp.status_code == 404:
+                error_msg = "GitHub 仓库暂未发布正式发行版本"
+            else:
+                error_msg = f"检查更新失败（GitHub 返回 HTTP {resp.status_code}）"
     except httpx.TimeoutException:
         error_msg = "连接 GitHub 超时，请检查网络或代理设置"
     except httpx.RequestError:
