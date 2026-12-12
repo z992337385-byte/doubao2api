@@ -505,6 +505,35 @@ def _text_from_body(raw: str) -> str:
     return ""
 
 
+def _image_ability_from_body(raw: str) -> tuple[str, str] | None:
+    """Return (model, ratio) pinned by the composer's chat_ability block, or None."""
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return None
+    ability = payload.get("chat_ability") if isinstance(payload, dict) else None
+    if not isinstance(ability, dict):
+        return None
+    param = ability.get("ability_param")
+    if isinstance(param, str):
+        try:
+            param = json.loads(param)
+        except Exception:
+            return None
+    if not isinstance(param, dict):
+        return None
+    inner = param.get("ability_param") if isinstance(param.get("ability_param"), dict) else param
+    model = str(inner.get("model") or "").strip()
+    ratio = str(inner.get("ratio") or "").strip()
+    if not model:
+        return None
+    return model, ratio
+
+
+# Ratio buttons shown in the 图片生成 composer's ratio popover.
+UI_RATIO_LABELS = {"9:21", "9:16", "2:3", "3:4", "1:1", "4:3", "3:2", "16:9", "21:9"}
+
+
 def _bot_id_from_body(raw: str) -> str:
     try:
         payload = json.loads(raw)
@@ -707,6 +736,11 @@ class WorkerPage:
         self.active_mode: str | None = None
         self.active_model: str | None = None
         self.active_started: float | None = None
+        # UI image guard: expected {"model", "ratio"} for the next completion
+        # request; the route handler aborts the request when it does not match.
+        self.ui_guard: dict | None = None
+        self.ui_guard_violation: str | None = None
+        self.ui_guard_seen: tuple[str, str] | None = None
 
 
 class DoubaoWorker:
@@ -1152,8 +1186,40 @@ class DoubaoWorker:
                     return
             slot.responses.append(resp)
 
+        def on_route(route):
+            req = route.request
+            guard = slot.ui_guard
+            if guard is None or req.method != "POST":
+                route.continue_()
+                return
+            slot.ui_guard = None
+            got = _image_ability_from_body(req.post_data or "")
+            want_model = guard.get("model") or ""
+            want_ratio = guard.get("ratio") or ""
+            bad = None
+            if got is None:
+                bad = "请求体里没有 chat_ability（页面没有进入图片生成模式）"
+            elif got[0] != want_model:
+                bad = "chat_ability.model=%r，期望 %r" % (got[0], want_model)
+            elif want_ratio and got[1] != want_ratio:
+                bad = "chat_ability.ratio=%r，期望 %r" % (got[1], want_ratio)
+            if bad:
+                slot.ui_guard_violation = bad
+                self._log("标签页 %d 拦截了不符合预期的生图请求：%s" % (slot.index + 1, bad))
+                try:
+                    route.abort()
+                except Exception:
+                    pass
+                return
+            slot.ui_guard_seen = got
+            route.continue_()
+
         slot.page.on("request", on_request)
         slot.page.on("response", on_response)
+        try:
+            slot.page.route("**/chat/completion**", on_route)
+        except Exception as exc:
+            self._log("标签页 %d 安装生图请求校验失败: %s" % (slot.index + 1, exc))
 
     def _warmup(self, slot: WorkerPage | None = None) -> None:
         """Run one quick UI turn so the tab mints its live device identity."""
@@ -1276,6 +1342,9 @@ class DoubaoWorker:
         slot.active_mode = None
         slot.active_model = None
         slot.active_started = None
+        slot.ui_guard = None
+        slot.ui_guard_violation = None
+        slot.ui_guard_seen = None
 
     def _choose_mode(self, slot: WorkerPage, task: dict) -> str:
         """Choose 'fetch' or 'ui' for this turn."""
@@ -1517,13 +1586,13 @@ class DoubaoWorker:
         if not forced and ratio in prompt:
             return ""
         if ratio in {"3:4", "2:3", "9:16", "9:21"}:
-            orient = "竖版构图 / vertical %s aspect ratio" % ratio
+            orient = "竖版构图"
         elif ratio in {"4:3", "3:2", "16:9", "21:9"}:
-            orient = "横版构图 / horizontal %s aspect ratio" % ratio
+            orient = "横版构图"
         elif ratio == "1:1":
-            orient = "方形构图 / square 1:1 aspect ratio"
+            orient = "方形构图"
         else:
-            orient = "%s aspect ratio" % ratio
+            orient = "%s比例构图" % ratio
         if forced:
             return "画面比例覆盖要求：必须按 %s %s生成" % (
                 ratio, orient
@@ -1788,11 +1857,159 @@ class DoubaoWorker:
         except Exception as exc:
             self._log("切换推理强度失败（继续执行）: %s" % exc)
 
+    # -- 图片生成 composer (model + ratio pinned exactly like a manual pick) --
+
+    _IMAGE_LABELS_JS = r"""() => {
+      const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+      const inPopup = el => !!el.closest('[role="menu"],[role="dialog"],[role="listbox"],[data-radix-popper-content-wrapper]');
+      const isOpen = el => !!el && (el.getAttribute('aria-expanded') === 'true' || el.getAttribute('data-state') === 'open');
+      let model = null, ratio = null;
+      const mBtn = document.querySelector('button[data-input-engine-actionbar-control-key="model"]');
+      if (mBtn && vis(mBtn)) {
+        const t = (mBtn.textContent || '').trim().replace(/\s+/g, ' ');
+        const r = mBtn.getBoundingClientRect();
+        const name = t.startsWith('模型 ') ? t.slice(3).trim() : t;
+        model = {text: name, x: r.x + r.width / 2, y: r.y + r.height / 2, open: isOpen(mBtn)};
+      }
+      const rBtn = document.querySelector('button[data-input-engine-actionbar-render-entry-key="image-generation-params-panel"]');
+      if (rBtn && vis(rBtn)) {
+        const t = (rBtn.textContent || '').trim().replace(/\s+/g, ' ');
+        const r = rBtn.getBoundingClientRect();
+        ratio = {text: t, x: r.x + r.width / 2, y: r.y + r.height / 2, open: isOpen(rBtn)};
+      }
+      if (!model || !ratio) {
+        const ratios = [];
+        for (const el of document.querySelectorAll('div,span,button')) {
+          if (el.children.length > 3 || !vis(el) || inPopup(el)) continue;
+          const t = (el.textContent || '').trim().replace(/\s+/g, ' ');
+          const r = el.getBoundingClientRect();
+          if (!model && /^模型 \S.{0,40}$/.test(t)) {
+            const btn = el.closest('button');
+            model = {text: t.slice(3).trim(), x: r.x + r.width / 2, y: r.y + r.height / 2, open: isOpen(btn)};
+          } else if (!ratio && /^(自动比例|\d+:\d+)( · (保留背景|透明背景))?$/.test(t)) {
+            const btn = el.closest('button');
+            ratios.push({text: t, x: r.x + r.width / 2, y: r.y + r.height / 2, open: isOpen(btn)});
+          }
+        }
+        if (!ratio && model) {
+          const row = ratios.filter(c => Math.abs(c.y - model.y) < 20 && c.x > model.x);
+          if (row.length) ratio = row[row.length - 1];
+        }
+      }
+      return {model, ratio};
+    }"""
+
+    def _image_labels(self, slot: WorkerPage) -> dict:
+        try:
+            return slot.page.evaluate(self._IMAGE_LABELS_JS) or {}
+        except Exception:
+            return {}
+
+    def _click_menu_option(self, slot: WorkerPage, selector: str, label: str) -> bool:
+        try:
+            box = slot.page.evaluate("""({selector, label}) => {
+              const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+              const hits = [];
+              for (const el of document.querySelectorAll(selector)) {
+                if (!vis(el)) continue;
+                const own = (el.textContent || '').trim();
+                let ok = own === label;
+                if (!ok) {
+                  for (const d of el.querySelectorAll('div,span')) {
+                    if ((d.textContent || '').trim() === label) { ok = true; break; }
+                  }
+                }
+                if (!ok) continue;
+                const r = el.getBoundingClientRect();
+                hits.push({x: r.x + r.width / 2, y: r.y + r.height / 2});
+              }
+              return hits.length ? hits[hits.length - 1] : null;
+            }""", {"selector": selector, "label": label})
+        except Exception:
+            box = None
+        if not box:
+            return False
+        slot.page.mouse.click(box["x"], box["y"])
+        slot.page.wait_for_timeout(random.randint(700, 1100))
+        return True
+
+    def _ensure_image_skill(self, slot: WorkerPage, model: str, ratio: str) -> None:
+        """Open 图片生成 and pin model + ratio through the real dropdowns."""
+        page = slot.page
+        labels = self._image_labels(slot)
+        if not labels.get("model"):
+            if not self._click_exact_button(slot, ["图片生成"], max_children=2):
+                # The toolbar shortcut may be hidden inside an old thread.
+                self._goto_new_chat(slot)
+                slot.thread_turns = 0
+                slot.thread_kind = None
+                self._click_exact_button(slot, ["图片生成"], max_children=2)
+            page.wait_for_timeout(random.randint(1200, 1800))
+            labels = self._image_labels(slot)
+        if not labels.get("model"):
+            raise DoubaoError("未能打开豆包「图片生成」面板，已拒绝发送（避免回落到默认生图模型）")
+
+        if labels["model"]["text"] != model:
+            page.mouse.click(labels["model"]["x"], labels["model"]["y"])
+            page.wait_for_timeout(random.randint(700, 1100))
+            if not self._click_menu_option(slot, '[role="menuitem"]', model):
+                page.keyboard.press("Escape")
+                raise DoubaoError("「模型」下拉中找不到 %s，已拒绝发送" % model)
+            labels = self._image_labels(slot)
+            if not labels.get("model") or labels["model"]["text"] != model:
+                raise DoubaoError("选择模型 %s 后界面仍显示 %r，已拒绝发送"
+                                  % (model, (labels.get("model") or {}).get("text")))
+            self._log("标签页 %d 已在「模型」下拉中选中 %s" % (slot.index + 1, model))
+
+        want = ratio if ratio in UI_RATIO_LABELS else "auto"
+        if ratio not in ("", "auto") and want == "auto":
+            self._log("比例 %s 不在豆包可选列表中，改用自动比例" % ratio)
+        want_prefix = "自动比例" if want == "auto" else want
+        is_want = lambda s: s == want_prefix or s.startswith(want_prefix + " ")
+        cur = (labels.get("ratio") or {}).get("text") or ""
+        if not labels.get("ratio"):
+            try:
+                row = page.evaluate("""() => { const t = document.querySelector('textarea, [contenteditable=\"true\"]');
+                  let n = t; for (let i = 0; i < 6 && n && n.parentElement; i++) n = n.parentElement;
+                  return n ? (n.innerText || '').replace(/\\s+/g, ' ').slice(0, 160) : ''; }""")
+            except Exception:
+                row = ""
+            raise DoubaoError("未找到「比例」按钮，已拒绝发送（输入区：%s）" % row)
+        if not is_want(cur) or "透明背景" in cur:
+            page.mouse.click(labels["ratio"]["x"], labels["ratio"]["y"])
+            page.wait_for_timeout(random.randint(700, 1100))
+            if not is_want(cur):
+                if not self._click_menu_option(slot, "button", "自动" if want == "auto" else want):
+                    page.keyboard.press("Escape")
+                    raise DoubaoError("「比例」面板中找不到 %s，已拒绝发送" % want)
+            if "透明背景" in ((self._image_labels(slot).get("ratio") or {}).get("text") or cur):
+                self._click_menu_option(slot, '[role="menuitemradio"]', "保留背景")
+            labels = self._image_labels(slot)
+            if (labels.get("ratio") or {}).get("open") or page.evaluate(
+                    "() => !!document.querySelector('[data-radix-popper-content-wrapper],[role=\"menu\"]')"):
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(500)
+                labels = self._image_labels(slot)
+            cur = (labels.get("ratio") or {}).get("text") or ""
+            if not is_want(cur):
+                raise DoubaoError("选择比例 %s 后界面显示 %r，已拒绝发送" % (want, cur))
+            self._log("标签页 %d 已选比例：%s" % (slot.index + 1, cur))
+        if not labels.get("model") or labels["model"]["text"] != model:
+            raise DoubaoError("设置比例后模型变为 %r，已拒绝发送"
+                              % ((labels.get("model") or {}).get("text")))
+        if (labels.get("model") or {}).get("open") or (labels.get("ratio") or {}).get("open"):
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(400)
+
     def _start_ui_turn(self, slot: WorkerPage, task: dict) -> None:
         """Prepare a clean thread in the tab and submit through the composer."""
         page = slot.page
         work = bool(task.get("work"))
         target_kind = "work" if work else ("image" if task.get("image_model") else "chat")
+        image_skill = (not work) and bool(task.get("image_model"))
+        slot.ui_guard = None
+        slot.ui_guard_violation = None
+        slot.ui_guard_seen = None
 
         limit_ok = (self.reuse_max_turns == 0) or (slot.thread_turns < self.reuse_max_turns)
         in_work_tab = self._work_tab_active(slot)
@@ -1833,15 +2050,37 @@ class DoubaoWorker:
             if not self._work_tab_active(slot):
                 raise DoubaoError("设置推理强度后“工作模式”丢失，已拒绝发送")
 
+        ui_ratio = task.get("ratio") or "auto"
+        if image_skill:
+            ui_ratio = ui_ratio if ui_ratio in UI_RATIO_LABELS else "auto"
+            self._ensure_image_skill(slot, task["image_model"], ui_ratio)
+        elif not work:
+            # Ensure a plain chat turn is not stuck inside the 图片生成 composer.
+            try:
+                exit_box = page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid="skill_input_exit_button"]');
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  if (!r.width || !r.height) return null;
+                  return {x: r.x + r.width - 10, y: r.y + r.height / 2};
+                }""")
+                if exit_box:
+                    page.mouse.click(exit_box["x"], exit_box["y"])
+                    page.wait_for_timeout(600)
+            except Exception:
+                pass
+
         prompt_text = task["prompt"]
         if task.get("work") or task.get("image_model"):
+            # In the 图片生成 composer the text goes straight to Seedream (same as
+            # the fetch body), so no chat-style "请只生成1张图片：" prefix.
             prompt_text = self._prepare_image_prompt(
                 prompt_text,
                 ratio=task.get("ratio") or "auto",
                 forced=bool(task.get("ratio_forced")),
                 single_image=(task.get("n", 1) <= 1),
                 work=work,
-                ui_mode=True,
+                ui_mode=not image_skill,
             )
 
         task["_baseline"] = page.evaluate("""() => Array.from(
@@ -1855,41 +2094,76 @@ class DoubaoWorker:
 
         # Click the composer so Camoufox's humanize=True produces a natural
         # pointer path; fall back to focus() when no usable coordinates exist.
+        _COMPOSER_SEL_JS = """() => {
+          const el = document.querySelector('[data-testid="chat_input_input"] textarea') ||
+                     document.querySelector('[data-testid="chat_input_input"] [contenteditable="true"]') ||
+                     document.querySelector('textarea') ||
+                     document.querySelector('[contenteditable="true"]');
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          if (!r.width || !r.height) return null;
+          return {x: r.x + Math.min(r.width / 2, 120), y: r.y + r.height / 2};
+        }"""
+        _FOCUS_COMPOSER_JS = """() => {
+          const el = document.querySelector('[data-testid="chat_input_input"] textarea') ||
+                     document.querySelector('[data-testid="chat_input_input"] [contenteditable="true"]') ||
+                     document.querySelector('textarea') ||
+                     document.querySelector('[contenteditable="true"]');
+          if (el) el.focus();
+        }"""
         box = None
         try:
-            box = page.evaluate("""() => {
-              const el = document.querySelector('textarea') ||
-                         document.querySelector('[contenteditable="true"]');
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              if (!r.width || !r.height) return null;
-              return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-            }""")
+            box = page.evaluate(_COMPOSER_SEL_JS)
         except Exception:
             box = None
         if box:
             try:
                 page.mouse.click(box["x"], box["y"])
             except Exception:
-                page.evaluate("""() => {
-                  const el = document.querySelector('textarea') ||
-                             document.querySelector('[contenteditable="true"]');
-                  if (el) el.focus();
-                }""")
+                page.evaluate(_FOCUS_COMPOSER_JS)
         else:
-            page.evaluate("""() => {
-              const el = document.querySelector('textarea') ||
-                         document.querySelector('[contenteditable="true"]');
-              if (el) el.focus();
-            }""")
+            page.evaluate(_FOCUS_COMPOSER_JS)
         # insert_text keeps long prompts at millisecond speed (no fake typing).
         page.keyboard.insert_text(prompt_text)
         page.wait_for_timeout(random.randint(450, 900))
+        # Verify text actually landed in the composer (e.g. if a stray popover
+        # swallowed the first click); re-focus and retry once if empty.
+        try:
+            entered = page.evaluate("""() => {
+              const el = document.querySelector('[data-testid="chat_input_input"] textarea') ||
+                         document.querySelector('[data-testid="chat_input_input"] [contenteditable="true"]') ||
+                         document.querySelector('textarea') ||
+                         document.querySelector('[contenteditable="true"]');
+              if (!el) return '';
+              return (el.value !== undefined ? el.value : el.innerText || '').trim();
+            }""")
+        except Exception:
+            entered = prompt_text
+        if not entered:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+            if box:
+                try:
+                    page.mouse.click(box["x"], box["y"])
+                except Exception:
+                    page.evaluate(_FOCUS_COMPOSER_JS)
+            else:
+                page.evaluate(_FOCUS_COMPOSER_JS)
+            page.wait_for_timeout(200)
+            page.keyboard.insert_text(prompt_text)
+            page.wait_for_timeout(random.randint(450, 900))
 
         if work and not self._work_tab_active(slot):
             raise DoubaoError("发送前“工作模式”丢失，已拒绝发送")
         if not work and self._work_tab_active(slot):
             raise DoubaoError("发送前检测到页面处于“工作模式”，已拒绝发送（避免免费渠道误扣积分）")
+        if image_skill:
+            labels = self._image_labels(slot)
+            if not labels.get("model") or labels["model"]["text"] != task["image_model"]:
+                raise DoubaoError("发送前「模型」显示为 %r 而不是 %s，已拒绝发送"
+                                  % ((labels.get("model") or {}).get("text"), task["image_model"]))
+            slot.ui_guard = {"model": task["image_model"],
+                             "ratio": "" if ui_ratio == "auto" else ui_ratio}
         page.keyboard.press("Enter")
         slot.turns += 1
         slot.thread_kind = target_kind
@@ -1919,6 +2193,20 @@ class DoubaoWorker:
         page = slot.page
         deadline = task["_started"] + task["timeout"]
         now = time.time()
+
+        if slot.ui_guard_violation:
+            reason = slot.ui_guard_violation
+            slot.ui_guard_violation = None
+            slot.ui_guard = None
+            raise DoubaoError("已拦截并取消本次生图请求：%s（不会用默认模型出图）" % reason)
+        if slot.ui_guard_seen and not task.get("_guard_logged"):
+            task["_guard_logged"] = True
+            self._log("标签页 %d 已核验页面请求：chat_ability.model=%s ratio=%s"
+                      % (slot.index + 1, slot.ui_guard_seen[0], slot.ui_guard_seen[1] or "auto"))
+        if (slot.ui_guard is not None and now - task["_started"] > 25
+                and not slot.responses):
+            slot.ui_guard = None
+            raise DoubaoError("按下发送后 25 秒内页面未发出生图请求，已放弃本次任务")
 
         if now > deadline:
             if not task["_grace_used"]:
