@@ -13,7 +13,8 @@ import os
 import threading
 from typing import Any
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
+GITHUB_REPO = "z992337385-byte/doubao2api"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")

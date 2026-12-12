@@ -1226,6 +1226,182 @@ def admin_window_show():
     return {"ok": True, "shown": False}
 
 
+UPDATE_CACHE_TTL_SECONDS = 1800
+_update_cache_lock = threading.Lock()
+_update_cache: dict[str, Any] = {
+    "checked_at": 0.0,
+    "data": None,
+}
+
+
+def _normalize_version_str(ver: str | None) -> str:
+    s = str(ver or "").strip()
+    if s[:1] in ("v", "V"):
+        s = s[1:].strip()
+    return s
+
+
+def _parse_semver(ver: str | None) -> tuple[tuple[int, ...], tuple[tuple[int, int | str], ...]]:
+    """Parse a semantic version like 'v0.2.1' or '0.3.0-beta1' into (core_nums, pre_tokens)."""
+    s = _normalize_version_str(ver)
+    if not s:
+        return ((0,), ())
+    s = s.split("+", 1)[0].strip()
+    if "-" in s:
+        core_str, pre_str = s.split("-", 1)
+    else:
+        core_str, pre_str = s, ""
+
+    core_parts: list[int] = []
+    for seg in core_str.split("."):
+        m = re.match(r"^\s*(\d+)", seg)
+        if m:
+            core_parts.append(int(m.group(1)))
+        elif not core_parts:
+            core_parts.append(0)
+    if not core_parts:
+        core_parts = [0]
+
+    pre_tokens: list[tuple[int, int | str]] = []
+    if pre_str.strip():
+        for chunk in re.split(r"[.\-_]+", pre_str.strip()):
+            if not chunk:
+                continue
+            for part in re.findall(r"\d+|[A-Za-z]+", chunk):
+                if part.isdigit():
+                    pre_tokens.append((0, int(part)))
+                else:
+                    pre_tokens.append((1, part.lower()))
+
+    return (tuple(core_parts), tuple(pre_tokens))
+
+
+def compare_versions(a: str | None, b: str | None) -> int:
+    """Compare two semantic versions. Returns -1 if a < b, 0 if a == b, 1 if a > b."""
+    core_a, pre_a = _parse_semver(a)
+    core_b, pre_b = _parse_semver(b)
+    max_len = max(len(core_a), len(core_b))
+    padded_a = core_a + (0,) * (max_len - len(core_a))
+    padded_b = core_b + (0,) * (max_len - len(core_b))
+    if padded_a != padded_b:
+        return -1 if padded_a < padded_b else 1
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a:
+        return 1
+    if not pre_b:
+        return -1
+    if pre_a != pre_b:
+        return -1 if pre_a < pre_b else 1
+    return 0
+
+
+def _github_repo_url() -> str:
+    return f"https://github.com/{app_config.GITHUB_REPO}"
+
+
+def _github_releases_url() -> str:
+    return f"https://github.com/{app_config.GITHUB_REPO}/releases"
+
+
+def check_github_update(force: bool = False) -> dict[str, Any]:
+    """Check latest GitHub Release with a thread-safe 30-minute in-memory cache."""
+    now = time.time()
+    if not force:
+        with _update_cache_lock:
+            cached = _update_cache.get("data")
+            checked_at = float(_update_cache.get("checked_at") or 0.0)
+            if cached is not None and (now - checked_at) < UPDATE_CACHE_TTL_SECONDS:
+                res = dict(cached)
+                res["current_version"] = app_config.VERSION
+                if res.get("latest_version"):
+                    res["has_update"] = compare_versions(app_config.VERSION, res["latest_version"]) < 0
+                return res
+
+    api_url = f"https://api.github.com/repos/{app_config.GITHUB_REPO}/releases/latest"
+    fallback_url = _github_releases_url()
+    checked_ts = int(now)
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"Doubao2API/{app_config.VERSION}",
+    }
+
+    error_msg = ""
+    payload: dict[str, Any] | None = None
+    try:
+        with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+            resp = client.get(api_url, headers=headers)
+        if resp.status_code == 200:
+            data = resp.json()
+            tag_name = str(data.get("tag_name") or "").strip()
+            latest_ver = _normalize_version_str(tag_name)
+            release_name = str(data.get("name") or tag_name or "").strip()
+            release_notes = str(data.get("body") or "")
+            release_url = str(data.get("html_url") or fallback_url).strip() or fallback_url
+            published_at = str(data.get("published_at") or "")
+            assets: list[dict[str, Any]] = []
+            for item in (data.get("assets") or []):
+                if not isinstance(item, dict):
+                    continue
+                assets.append({
+                    "name": str(item.get("name") or ""),
+                    "size": int(item.get("size") or 0),
+                    "download_url": str(item.get("browser_download_url") or ""),
+                })
+            has_update = bool(latest_ver) and compare_versions(app_config.VERSION, latest_ver) < 0
+            payload = {
+                "ok": True,
+                "current_version": app_config.VERSION,
+                "latest_version": latest_ver,
+                "has_update": has_update,
+                "release_name": release_name,
+                "release_notes": release_notes,
+                "release_url": release_url,
+                "published_at": published_at,
+                "assets": assets,
+                "checked_at": checked_ts,
+                "error": "",
+            }
+        elif resp.status_code == 404:
+            error_msg = "GitHub 仓库暂未发布正式发行版本"
+        elif resp.status_code in (403, 429):
+            error_msg = "GitHub API 请求受限，请稍后再试"
+        else:
+            error_msg = f"检查更新失败（GitHub 返回 HTTP {resp.status_code}）"
+    except httpx.TimeoutException:
+        error_msg = "连接 GitHub 超时，请检查网络或代理设置"
+    except httpx.RequestError:
+        error_msg = "无法连接 GitHub，请检查网络连接后重试"
+    except Exception as exc:
+        error_msg = f"检查更新失败：{exc}"
+
+    if payload is not None:
+        with _update_cache_lock:
+            _update_cache["checked_at"] = now
+            _update_cache["data"] = dict(payload)
+        return payload
+
+    return {
+        "ok": False,
+        "current_version": app_config.VERSION,
+        "latest_version": "",
+        "has_update": False,
+        "release_name": "",
+        "release_notes": "",
+        "release_url": fallback_url,
+        "published_at": "",
+        "assets": [],
+        "checked_at": checked_ts,
+        "error": error_msg or "检查更新失败，请稍后重试",
+    }
+
+
+@app.get("/api/admin/update/check")
+def admin_update_check(force: str = "false"):
+    is_force = str(force or "").strip().lower() in ("1", "true", "yes", "on")
+    return check_github_update(force=is_force)
+
+
 @app.get("/api/admin/version")
 def admin_version():
     camoufox_exe = os.path.join(HERE, "camoufox", "camoufox.exe")
@@ -1241,6 +1417,7 @@ def admin_version():
             pass
     return {
         "version": app_config.VERSION,
+        "repo_url": _github_repo_url(),
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "workspace": HERE,

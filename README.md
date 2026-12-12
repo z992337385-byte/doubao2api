@@ -1,4 +1,4 @@
-# Doubao2API (v0.2.0)
+# Doubao2API (v0.2.1)
 
 把**豆包（Doubao）网页版的生图与对话能力**包装成标准 OpenAI 兼容接口，并自带仿 **AIStudio2API** 风格的独立桌面管理控制台。
 
@@ -26,7 +26,7 @@
 
 需要 **Windows + Python 3.10+**。
 
-- **方式 A（最省事：下载自带浏览器整合包）**：前往本仓库右侧 **Releases** 下载 `doubao2api-v0.2.0-windows-with-camoufox.zip` 并解压，然后安装 Python 依赖即可：
+- **方式 A（最省事：下载自带浏览器整合包）**：前往本仓库右侧 **Releases** 下载 `doubao2api-v0.2.1-windows-with-camoufox.zip` 并解压，然后安装 Python 依赖即可：
   ```powershell
   pip install -r requirements.txt
   ```

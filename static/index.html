@@ -93,13 +93,14 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
             <span>版本</span>
           </span>
+          <span class="nav-update-dot" id="nav-version-dot" hidden title="发现新版本"></span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
         <div class="status-row">
           <span class="status-text" id="sb-status-text">检测中…</span>
-          <span class="version-tag" id="sb-version">v0.2.0</span>
+          <span class="version-tag" id="sb-version">v0.2.1</span>
         </div>
         <div class="status-sub" id="sb-status-sub">正在连接本地服务</div>
         <div class="footer-btns">
@@ -708,26 +709,56 @@
       <section class="view-pane" id="view-version">
         <header class="page-header">
           <div>
-            <h1 class="page-title">版本与环境</h1>
-            <p class="page-subtitle">当前软件版本、运行目录与功能说明</p>
+            <h1 class="page-title">版本与更新</h1>
+            <p class="page-subtitle">查看当前版本，从 GitHub 发行版本在线检查更新</p>
           </div>
         </header>
         <div class="page-body">
           <div class="card">
-            <div class="card-header"><span>关于 Doubao2API</span></div>
-            <div class="card-body" id="version-info-box">加载中…</div>
-          </div>
-          <div class="card">
-            <div class="card-header"><span>v0.2.0 更新亮点</span></div>
-            <div class="card-body" style="line-height:1.75;color:var(--text-secondary);">
-              <ul style="margin:0;padding-left:18px;">
-                <li><b>桌面端可视化控制台</b>：支持独立窗口与网页双模式，包含日志、账户、接入、模型目录、冷却与请求、用量、服务配置、API 试用全套功能。</li>
-                <li><b>修复模型与画面比例切换</b>：采用页面内直连（<code>fetch + chat_ability</code>）发送生图请求，Seedream 5.5 / 5.0 Pro / 4.5 等模型与 16:9、9:16 等比例真正生效。</li>
-                <li><b>彻底隔离每次对话</b>：每次请求自动创建独立新会话，不同调用之间不再互相污染上下文。</li>
-                <li><b>安全提取登录态</b>：仅清理本次自己创建的单个卷影快照，不再误删系统还原点与其它备份快照；新增粘贴 Cookie / JSON 导入。</li>
-                <li><b>稳定性与真实流式</b>：新增浏览器崩溃自动恢复、风控冷却倒计时保护、对话接口真实逐字流式返回及数据持久化。</li>
-              </ul>
+            <div class="card-header"><span>版本状态</span></div>
+            <div class="card-body">
+              <div class="ver-compare-grid">
+                <div class="ver-col">
+                  <div class="ver-col-label">当前版本</div>
+                  <div class="ver-col-value mono" id="ver-current">v0.2.1</div>
+                </div>
+                <div class="ver-col">
+                  <div class="ver-col-label">最新版本</div>
+                  <div class="ver-col-value-row">
+                    <span class="ver-col-value mono" id="ver-latest">检测中…</span>
+                    <span class="ver-published muted" id="ver-published"></span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="ver-status-row" id="ver-status-row">
+                <span class="ver-status-pill is-idle" id="ver-status-pill">正在检查更新…</span>
+              </div>
+
+              <div class="ver-actions">
+                <button class="btn btn-primary" id="btn-check-update">检查更新</button>
+                <a class="btn" id="link-github-release" href="https://github.com/z992337385-byte/doubao2api/releases" target="_blank" rel="noopener noreferrer">在 GitHub 查看</a>
+                <a class="btn" id="link-download-zip" href="#" target="_blank" rel="noopener noreferrer" hidden>下载最新整合包</a>
+              </div>
+
+              <p class="ver-hint">
+                源码版本可运行 <code>git pull</code> 更新，或下载最新整合包覆盖程序文件（保留本地 <code>session.json</code> 和 <code>config.json</code>）。
+              </p>
             </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><span id="ver-notes-title">更新说明</span></div>
+            <div class="card-body">
+              <div class="release-notes-box md-body" id="ver-release-notes">
+                <div class="muted">正在获取更新说明…</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><span>运行环境信息</span></div>
+            <div class="card-body" id="version-info-box">加载中…</div>
           </div>
         </div>
       </section>

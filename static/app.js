@@ -13,6 +13,8 @@
     chatHistory: [],
     drawing: false,
     chatting: false,
+    updateInfo: null,
+    checkingUpdate: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -949,9 +951,302 @@ for chunk in stream:
     }
   }
 
-  // ---------------- 9. 版本 ----------------
+  // ---------------- 9. 版本与更新 ----------------
+
+  function fmtVer(ver) {
+    const s = String(ver || "").trim();
+    if (!s) return "-";
+    return /^[vV]/.test(s) ? `v${s.slice(1)}` : `v${s}`;
+  }
+
+  function fmtIsoLocal(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!n || n <= 0) return "";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function isSafeHttpUrl(url) {
+    return /^https?:\/\/[^\s"'<>]+$/i.test(String(url || "").trim());
+  }
+
+  function renderInlineMd(rawText) {
+    const escaped = esc(rawText).replace(/'/g, "&#39;");
+    const parts = escaped.split(/(`[^`\n]+`)/g);
+    return parts.map((part) => {
+      if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+        return `<code>${part.slice(1, -1)}</code>`;
+      }
+      let out = part;
+      out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, rawUrl) => {
+        const unescapedUrl = rawUrl.replace(/&amp;/g, "&");
+        if (!isSafeHttpUrl(unescapedUrl)) return label;
+        return `<a href="${esc(unescapedUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      });
+      out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+      return out;
+    }).join("");
+  }
+
+  function renderMarkdownSafe(md) {
+    const text = String(md || "").replace(/\r\n?/g, "\n").trim();
+    if (!text) return "";
+
+    const lines = text.split("\n");
+    const html = [];
+    let i = 0;
+
+    const isTableSep = (line) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+    const splitTableRow = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Fenced code block
+      if (/^\s*```/.test(line)) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !/^\s*```/.test(lines[i])) {
+          codeLines.push(esc(lines[i]));
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        html.push(`<pre><code>${codeLines.join("\n")}</code></pre>`);
+        continue;
+      }
+
+      // Blank line
+      if (!line.trim()) {
+        i += 1;
+        continue;
+      }
+
+      // Heading
+      const hm = line.match(/^\s*(#{1,4})\s+(.+?)\s*#*$/);
+      if (hm) {
+        const level = hm[1].length;
+        html.push(`<h${level}>${renderInlineMd(hm[2])}</h${level}>`);
+        i += 1;
+        continue;
+      }
+
+      // Table
+      if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = splitTableRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          rows.push(splitTableRow(lines[i]));
+          i += 1;
+        }
+        const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMd(h)}</th>`).join("")}</tr></thead>`;
+        const tbody = rows.length
+          ? `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInlineMd(r[idx] || "")}</td>`).join("")}</tr>`).join("")}</tbody>`
+          : "";
+        html.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          items.push(`<li>${renderInlineMd(lines[i].replace(/^\s*[-*+]\s+/, ""))}</li>`);
+          i += 1;
+        }
+        html.push(`<ul>${items.join("")}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+          i += 1;
+        }
+        html.push(`<ol>${items.join("")}</ol>`);
+        continue;
+      }
+
+      // Blockquote
+      if (/^\s*>\s?/.test(line)) {
+        const qLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          qLines.push(renderInlineMd(lines[i].replace(/^\s*>\s?/, "")));
+          i += 1;
+        }
+        html.push(`<blockquote>${qLines.join("<br>")}</blockquote>`);
+        continue;
+      }
+
+      // Paragraph
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^\s*```/.test(lines[i]) &&
+        !/^\s*#{1,4}\s+/.test(lines[i]) &&
+        !/^\s*[-*+]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^\s*>\s?/.test(lines[i]) &&
+        !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))
+      ) {
+        pLines.push(renderInlineMd(lines[i]));
+        i += 1;
+      }
+      html.push(`<p>${pLines.join("<br>")}</p>`);
+    }
+
+    return html.join("");
+  }
+
+  function renderUpdateState(data) {
+    const dot = $("nav-version-dot");
+    if (dot) {
+      dot.hidden = !(data && data.ok && data.has_update);
+    }
+
+    const curVer = (data && data.current_version) || (state.overview && state.overview.version) || "0.2.1";
+    const curEl = $("ver-current");
+    const latestEl = $("ver-latest");
+    const pubEl = $("ver-published");
+    const pillEl = $("ver-status-pill");
+    const ghLink = $("link-github-release");
+    const zipLink = $("link-download-zip");
+    const notesTitleEl = $("ver-notes-title");
+    const notesBox = $("ver-release-notes");
+
+    if (curEl) curEl.textContent = fmtVer(curVer);
+
+    if (!data) {
+      if (latestEl) latestEl.textContent = "检测中…";
+      if (pubEl) pubEl.textContent = "";
+      if (pillEl) {
+        pillEl.className = "ver-status-pill is-idle";
+        pillEl.textContent = "正在检查更新…";
+      }
+      return;
+    }
+
+    const releaseUrl = isSafeHttpUrl(data.release_url)
+      ? data.release_url
+      : "https://github.com/z992337385-byte/doubao2api/releases";
+    if (ghLink) ghLink.href = releaseUrl;
+
+    if (data.ok) {
+      const latestText = data.latest_version ? fmtVer(data.latest_version) : fmtVer(curVer);
+      if (latestEl) latestEl.textContent = latestText;
+      const pubText = fmtIsoLocal(data.published_at);
+      if (pubEl) pubEl.textContent = pubText ? `发布于 ${pubText}` : "";
+
+      if (pillEl) {
+        if (data.has_update) {
+          pillEl.className = "ver-status-pill is-update";
+          pillEl.textContent = `有新版本 ${latestText}`;
+        } else {
+          pillEl.className = "ver-status-pill is-latest";
+          pillEl.textContent = "已是最新版本";
+        }
+      }
+
+      if (zipLink) {
+        const assets = Array.isArray(data.assets) ? data.assets : [];
+        const zipAsset = assets.find(
+          (a) => a && typeof a.name === "string" && a.name.toLowerCase().endsWith(".zip") && isSafeHttpUrl(a.download_url)
+        );
+        if (zipAsset) {
+          zipLink.href = zipAsset.download_url;
+          const sizeStr = fmtBytes(zipAsset.size);
+          zipLink.title = sizeStr ? `${zipAsset.name} (${sizeStr})` : zipAsset.name;
+          zipLink.hidden = false;
+        } else {
+          zipLink.hidden = true;
+        }
+      }
+
+      if (notesTitleEl) notesTitleEl.textContent = `${latestText} 更新说明`;
+      if (notesBox) {
+        const rendered = renderMarkdownSafe(data.release_notes);
+        notesBox.innerHTML = rendered || `<div class="muted">该发行版本未提供更新说明，可点击「在 GitHub 查看」。</div>`;
+      }
+    } else {
+      if (latestEl) latestEl.textContent = "暂未获取";
+      if (pubEl) pubEl.textContent = "";
+      if (pillEl) {
+        pillEl.className = "ver-status-pill is-error";
+        pillEl.textContent = data.error || "检查更新失败，请稍后重试";
+      }
+      if (zipLink) zipLink.hidden = true;
+      if (notesTitleEl) notesTitleEl.textContent = `${fmtVer(curVer)} 更新说明`;
+      if (notesBox) {
+        notesBox.innerHTML = `<div class="muted">${esc(data.error || "无法获取更新说明")}，可点击「在 GitHub 查看」或稍后重试。</div>`;
+      }
+    }
+  }
+
+  async function checkUpdates(force = false, silent = false) {
+    if (state.checkingUpdate) return;
+    state.checkingUpdate = true;
+    const btn = $("btn-check-update");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "检查中…";
+    }
+    try {
+      const qs = force ? "?force=1" : "";
+      const data = await api(`/api/admin/update/check${qs}`);
+      state.updateInfo = data;
+      renderUpdateState(data);
+      if (!silent) {
+        if (!data.ok) {
+          toast(data.error || "检查更新失败", "warn");
+        } else if (data.has_update) {
+          toast(`发现新版本 ${fmtVer(data.latest_version)}`, "ok");
+        } else {
+          toast("当前已是最新版本", "ok");
+        }
+      }
+    } catch (err) {
+      const fallback = {
+        ok: false,
+        current_version: (state.overview && state.overview.version) || "0.2.1",
+        latest_version: "",
+        has_update: false,
+        release_url: "https://github.com/z992337385-byte/doubao2api/releases",
+        release_notes: "",
+        assets: [],
+        error: `检查更新失败：${err.message}`,
+      };
+      state.updateInfo = fallback;
+      renderUpdateState(fallback);
+      if (!silent) toast(fallback.error, "warn");
+    } finally {
+      state.checkingUpdate = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "检查更新";
+      }
+    }
+  }
 
   async function loadVersion() {
+    if (state.updateInfo) {
+      renderUpdateState(state.updateInfo);
+    } else {
+      checkUpdates(false, true);
+    }
     try {
       const v = await api("/api/admin/version");
       $("version-info-box").innerHTML = `
@@ -960,6 +1255,7 @@ for chunk in stream:
             <tr><td style="width:180px;" class="muted">软件版本</td><td class="mono"><b>Doubao2API v${esc(v.version)}</b></td></tr>
             <tr><td class="muted">监听地址</td><td class="mono">${esc(v.listen.base_url)}</td></tr>
             <tr><td class="muted">Python 运行环境</td><td class="mono">Python ${esc(v.python)} (${esc(v.platform)})</td></tr>
+            <tr><td class="muted">工作目录</td><td class="mono">${esc(v.workspace)}</td></tr>
             <tr><td class="muted">内置 Camoufox 浏览器</td><td>${v.camoufox_present ? '<span class="badge badge-ok">已就绪</span>' : '<span class="badge badge-err">未找到</span>'} <span class="mono muted" style="font-size:12px;">${esc(v.camoufox_path)}</span></td></tr>
             <tr><td class="muted">配置文件路径</td><td class="mono">${esc(v.config_path)}</td></tr>
             <tr><td class="muted">登录态缓存文件</td><td class="mono">${esc(v.session_path)}</td></tr>
@@ -1215,6 +1511,12 @@ for chunk in stream:
       $("pg-chat-box").innerHTML = `<div class="chat-msg assistant">对话已清空，发一句话开始新测试吧。</div>`;
     });
 
+    // Version & Updates
+    const btnCheckUpdate = $("btn-check-update");
+    if (btnCheckUpdate) {
+      btnCheckUpdate.addEventListener("click", () => checkUpdates(true, false));
+    }
+
     // Lightbox
     $("lightbox-close").addEventListener("click", () => $("modal-lightbox").classList.remove("open"));
     $("modal-lightbox").addEventListener("click", (e) => {
@@ -1224,6 +1526,7 @@ for chunk in stream:
     // Initial load & background polling
     pollOverview().then(() => switchTab(state.activeTab));
     pollLogs(false);
+    checkUpdates(false, true);
 
     setInterval(() => {
       pollOverview();

@@ -23,3 +23,4 @@ backup_before_ui_*/
 *.bak-*
 *.orig
 *.tmp
+.mcp-trash/
