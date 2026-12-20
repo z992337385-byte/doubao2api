@@ -1322,8 +1322,20 @@ class DoubaoWorker:
                 slot.page.wait_for_timeout(250)
             except Exception:
                 time.sleep(0.25)
-        # A short, human-ish settle after the composer appears (no 8.5s blind wait).
-        slot.page.wait_for_timeout(random.randint(600, 1200))
+        # Wait briefly for full load so Doubao's async toolbar pills (对话/项目)
+        # finish inserting before UI clicks measure button coordinates.
+        load_deadline = time.time() + 3.5
+        while time.time() < load_deadline:
+            try:
+                if slot.page.evaluate("() => document.readyState === 'complete'"):
+                    break
+            except Exception:
+                break
+            try:
+                slot.page.wait_for_timeout(200)
+            except Exception:
+                time.sleep(0.2)
+        slot.page.wait_for_timeout(random.randint(350, 600))
 
     def _seed_cookies(self, ctx) -> None:
         if ctx is None:
@@ -2432,20 +2444,165 @@ class DoubaoWorker:
         slot.page.wait_for_timeout(random.randint(700, 1100))
         return True
 
+    _IMAGE_SKILL_BTN_JS = r"""() => {
+      const vis = el => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+      };
+      const inSidebar = el => !!el.closest('aside, nav, [data-testid*="sidebar"], [data-testid*="sider"]');
+      const pack = el => {
+        const r = el.getBoundingClientRect();
+        return {
+          x: r.x + r.width / 2,
+          y: r.y + r.height / 2,
+          rx: Math.round(r.x),
+          ry: Math.round(r.y),
+          ready: document.readyState,
+        };
+      };
+      const direct = document.querySelector('button[data-testid="skill_bar_button_3"]');
+      if (direct && vis(direct) && (direct.textContent || '').trim() === '图片生成') {
+        return pack(direct);
+      }
+      const composer = document.querySelector('[data-testid="chat_input"]') ||
+                       document.querySelector('[data-testid="chat_input_input"]') ||
+                       document.querySelector('textarea') ||
+                       document.querySelector('[contenteditable="true"]');
+      const cr = composer ? composer.getBoundingClientRect() : null;
+      const cands = [];
+      for (const el of document.querySelectorAll('button, [role="button"]')) {
+        if (!vis(el) || inSidebar(el)) continue;
+        if ((el.textContent || '').trim() !== '图片生成') continue;
+        const r = el.getBoundingClientRect();
+        const dist = cr ? Math.abs(r.y - cr.bottom) : 0;
+        cands.push({el, dist});
+      }
+      if (!cands.length) return null;
+      cands.sort((a, b) => a.dist - b.dist);
+      return pack(cands[0].el);
+    }"""
+
+    def _wait_image_labels(self, slot: WorkerPage, timeout_s: float = 3.5) -> dict:
+        deadline = time.time() + timeout_s
+        while True:
+            labels = self._image_labels(slot)
+            if labels.get("model"):
+                return labels
+            if time.time() >= deadline:
+                return labels
+            slot.page.wait_for_timeout(250)
+
+    def _try_open_image_skill(self, slot: WorkerPage, *, wait_s: float = 3.5) -> dict:
+        """Click 图片生成 only after its toolbar coordinate settles (no layout-shift miss)."""
+        page = slot.page
+        labels = self._image_labels(slot)
+        if labels.get("model"):
+            return labels
+
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+
+        # Wait until readyState=complete and the skill button stops shifting
+        # right as Doubao injects sibling pills (对话 / 项目) to its left.
+        stable_deadline = time.time() + 5.0
+        last_pos = None
+        stable_hits = 0
+        btn_info = None
+        while time.time() < stable_deadline:
+            try:
+                btn_info = page.evaluate(self._IMAGE_SKILL_BTN_JS)
+            except Exception:
+                btn_info = None
+            if btn_info:
+                pos = (btn_info["rx"], btn_info["ry"])
+                if btn_info.get("ready") == "complete":
+                    if last_pos is not None and abs(pos[0] - last_pos[0]) <= 1 and abs(pos[1] - last_pos[1]) <= 1:
+                        stable_hits += 1
+                    else:
+                        stable_hits = 0
+                    last_pos = pos
+                    if stable_hits >= 2:
+                        break
+                else:
+                    last_pos = pos
+                    stable_hits = 0
+            page.wait_for_timeout(250)
+
+        if not btn_info:
+            return self._image_labels(slot)
+
+        # Re-read coordinates immediately before clicking to eliminate any last-ms shift.
+        try:
+            fresh = page.evaluate(self._IMAGE_SKILL_BTN_JS) or btn_info
+            page.mouse.click(fresh["x"], fresh["y"])
+        except Exception:
+            pass
+
+        labels = self._wait_image_labels(slot, timeout_s=wait_s)
+        if labels.get("model"):
+            return labels
+
+        # Fallback: direct DOM .click() on the exact button in case humanized mouse
+        # travel crossed a late layout shift or transparent overlay.
+        try:
+            clicked_dom = bool(page.evaluate("""() => {
+              const vis = el => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const inSidebar = el => !!el.closest('aside, nav, [data-testid*="sidebar"], [data-testid*="sider"]');
+              const direct = document.querySelector('button[data-testid="skill_bar_button_3"]');
+              if (direct && vis(direct) && (direct.textContent || '').trim() === '图片生成') {
+                direct.click();
+                return true;
+              }
+              for (const el of document.querySelectorAll('button, [role="button"]')) {
+                if (!vis(el) || inSidebar(el)) continue;
+                if ((el.textContent || '').trim() === '图片生成') {
+                  el.click();
+                  return true;
+                }
+              }
+              return false;
+            }"""))
+        except Exception:
+            clicked_dom = False
+        if clicked_dom:
+            labels = self._wait_image_labels(slot, timeout_s=2.0)
+        return labels
+
     def _ensure_image_skill(self, slot: WorkerPage, model: str, ratio: str) -> None:
         """Open 图片生成 and pin model + ratio through the real dropdowns."""
         page = slot.page
         labels = self._image_labels(slot)
         if not labels.get("model"):
-            if not self._click_exact_button(slot, ["图片生成"], max_children=2):
-                # The toolbar shortcut may be hidden inside an old thread.
-                self._goto_new_chat(slot)
-                slot.thread_turns = 0
-                slot.thread_kind = None
-                self._click_exact_button(slot, ["图片生成"], max_children=2)
-            page.wait_for_timeout(random.randint(1200, 1800))
-            labels = self._image_labels(slot)
+            labels = self._try_open_image_skill(slot, wait_s=3.5)
         if not labels.get("model"):
+            # Recover from stray popovers, old threads without the skill bar, or
+            # a misclick into a sibling pill (e.g. 项目/对话) during late hydration.
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            self._dismiss_overlays(slot)
+            self._goto_new_chat(slot)
+            slot.thread_turns = 0
+            slot.thread_kind = None
+            labels = self._try_open_image_skill(slot, wait_s=4.5)
+        if not labels.get("model"):
+            try:
+                diag = page.evaluate("""() => ({
+                  url: location.href,
+                  ready: document.readyState,
+                  hasSkillBtn: !!document.querySelector('button[data-testid="skill_bar_button_3"]'),
+                })""")
+                self._log("标签页 %d 打开「图片生成」面板失败诊断: %s" % (slot.index + 1, diag))
+            except Exception:
+                pass
             raise DoubaoError("未能打开豆包「图片生成」面板，已拒绝发送（避免回落到默认生图模型）")
 
         if labels["model"]["text"] != model:
@@ -2503,6 +2660,10 @@ class DoubaoWorker:
     def _start_ui_turn(self, slot: WorkerPage, task: dict) -> None:
         """Prepare a clean thread in the tab and submit through the composer."""
         page = slot.page
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
         work = bool(task.get("work"))
         target_kind = "work" if work else ("image" if task.get("image_model") else "chat")
         image_skill = (not work) and bool(task.get("image_model"))
