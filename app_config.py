@@ -7,10 +7,10 @@ hand-edited file never stops the service from starting.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import threading
+import time
 from typing import Any
 
 VERSION = "0.2.1"
@@ -46,10 +46,17 @@ DEFAULTS: dict[str, Any] = {
     "default_reasoning_effort": "low",
     "force_image_ratio": "",    # empty = follow caller size; e.g. "3:4" to override
     "api_key": "",              # empty = no auth on /v1/*
+    "admin_password": "",       # optional auth for /api/admin/* (recommended on 0.0.0.0)
     "cooldown_seconds": 120,    # pause after Doubao risk control fires
+    "free_quota_exhausted_action": "fail_fast",  # fail_fast | fallback_work | try_anyway
+    "retry_transient_errors": True,              # auto-retry once on transient upstream glitches
+    "keepalive_whitespace": False,               # send leading spaces on slow non-stream responses
+    "inject_single_image_guard": True,           # append single-image / ratio guard to prompts
     "disabled_models": [],
     "work_credit_per_image": 12.71,
 }
+
+ALLOWED_FREE_QUOTA_ACTIONS = {"fail_fast", "fallback_work", "try_anyway"}
 
 ALLOWED_RATIOS = {
     "", "auto", "1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "9:21", "21:9",
@@ -62,23 +69,31 @@ RESTART_APP_KEYS = {"host", "port"}
 
 _lock = threading.Lock()
 _cache: dict[str, Any] | None = None
-_cache_stamp: tuple[int, int, bytes] | None = None
+_cache_stamp: tuple[int, int] | None = None
 
 
-def _config_snapshot() -> tuple[tuple[int, int, bytes] | None, bytes | None]:
-    """(fingerprint, raw bytes) of config.json.
+def _atomic_replace(src: str, dst: str, retries: int = 5) -> None:
+    """Replace dst with src, retrying brief Windows sharing violations."""
+    last_exc: OSError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(0.03 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
 
-    The fingerprint carries mtime, byte count *and* a content digest, so a hand edit
-    can never be swallowed by _cache — not even when it lands inside the filesystem
-    timestamp granularity or keeps the exact same byte count.
-    """
+
+def _config_stat() -> tuple[int, int] | None:
+    """Lightweight (mtime_ns, size) stat of config.json to avoid per-call disk reads."""
     try:
-        with open(CONFIG_PATH, "rb") as f:
-            data = f.read()
         st = os.stat(CONFIG_PATH)
     except OSError:
-        return None, None
-    return (st.st_mtime_ns, len(data), hashlib.blake2b(data, digest_size=8).digest()), data
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 def _coerce(key: str, value: Any) -> Any:
@@ -99,16 +114,27 @@ def _coerce(key: str, value: Any) -> Any:
 def load() -> dict[str, Any]:
     global _cache, _cache_stamp
     with _lock:
-        # Hand edits / external rewrites of config.json must win over the in-memory copy:
-        # only serve the cache while the file fingerprint is unchanged.
-        stamp, data = _config_snapshot()
-        if data is None:
+        # Hand edits / external rewrites of config.json win over the in-memory copy
+        # without re-reading and hashing the file on every request.
+        stamp = _config_stat()
+        if stamp is None:
             # Unreadable right now (atomic replace in flight): keep serving the cache
             # instead of silently falling back to DEFAULTS.
             if _cache is not None:
                 return dict(_cache)
+            data = None
         elif _cache is not None and stamp == _cache_stamp:
             return dict(_cache)
+        else:
+            try:
+                with open(CONFIG_PATH, "rb") as f:
+                    data = f.read()
+                    st = os.fstat(f.fileno())
+                stamp = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                if _cache is not None:
+                    return dict(_cache)
+                data = None
         cfg = dict(DEFAULTS)
         if data is not None:
             try:
@@ -149,6 +175,10 @@ def validate(cfg: dict[str, Any]) -> None:
             raise ValueError("超时必须在 30-900 秒之间")
     if not 0 <= cfg["cooldown_seconds"] <= 3600:
         raise ValueError("冷却时间必须在 0-3600 秒之间")
+    if cfg["free_quota_exhausted_action"] not in ALLOWED_FREE_QUOTA_ACTIONS:
+        raise ValueError("免费额度用尽策略只能是 fail_fast / fallback_work / try_anyway")
+    if cfg["work_credit_per_image"] < 0:
+        raise ValueError("工作模式单次积分估算值不能为负数")
 
 
 def update(changes: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -166,12 +196,19 @@ def update(changes: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     validate(new)
     changed = [k for k in DEFAULTS if new[k] != current[k]]
     with _lock:
-        tmp = CONFIG_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(new, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_PATH)
+        tmp = "%s.%d.%d.tmp" % (CONFIG_PATH, os.getpid(), threading.get_ident())
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(new, f, ensure_ascii=False, indent=2)
+            _atomic_replace(tmp, CONFIG_PATH)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
         _cache = dict(new)
-        _cache_stamp = _config_snapshot()[0]
+        _cache_stamp = _config_stat()
     return dict(new), changed
 
 

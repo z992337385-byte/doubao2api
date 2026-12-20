@@ -42,6 +42,31 @@ DEFAULT_BOT_ID = "7338286299411103781"
 DEFAULT_USER_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                      "data", "browser_profile")
 
+# Extra tabs opened on demand for concurrent requests are closed automatically
+# after this many idle seconds; tab #1 (index 0) stays warm for instant response.
+EXTRA_TAB_IDLE_SECONDS = 300.0
+
+# Safe Firefox memory/cache caps that preserve anti-bot/fingerprint coherence
+# while keeping browser_profile/cache2 small and preventing spare idle processes.
+CAMOUFOX_MEMORY_PREFS: dict[str, Any] = {
+    "browser.cache.disk.smart_size.enabled": False,
+    "browser.cache.disk.capacity": 65536,       # 64 MB disk cache cap (KB)
+    "browser.cache.disk.max_entry_size": 8192,  # 8 MB single-entry cap (KB)
+    "browser.cache.memory.capacity": 32768,     # 32 MB memory cache cap (KB)
+    "browser.cache.memory.max_entry_size": 4096,
+    "browser.sessionhistory.max_total_viewers": 0,
+    "dom.ipc.processPrelaunch.enabled": False,
+    "dom.ipc.processCount": 2,
+    "dom.ipc.processCount.webIsolated": 2,
+    "network.prefetch-next": False,
+    "network.dns.disablePrefetch": True,
+    "network.predictor.enabled": False,
+    "media.memory_cache_max_size": 8192,        # 8 MB (KB)
+    "media.cache_size": 16384,                  # 16 MB (KB)
+    "browser.tabs.unloadOnLowMemory": True,
+    "javascript.options.mem.high_water_mark": 96,
+}
+
 # block_type values observed in the SSE stream
 BLOCK_TEXT = 10000
 BLOCK_THINKING = 10040
@@ -92,27 +117,59 @@ def _format_upstream_error(err: dict) -> str:
     return text[:400]
 
 
+def _parse_decision(decision: Any) -> Any:
+    """Decode JSON-encoded upstream decision strings into Python objects when possible."""
+    if isinstance(decision, str):
+        s = decision.strip()
+        if s[:1] in "{[":
+            try:
+                return json.loads(s)
+            except ValueError:
+                return decision
+    return decision
+
+
 def _summarize_decision(decision: Any) -> str:
     """Compact, log-safe digest of an upstream ``decision`` payload."""
     if not decision:
         return ""
-    if isinstance(decision, str):
-        return decision.strip()[:120]
-    if isinstance(decision, dict):
-        kind = str(decision.get("type") or decision.get("decision_type") or "").strip()
+    parsed = _parse_decision(decision)
+    if isinstance(parsed, str):
+        return parsed.strip()[:120]
+    if isinstance(parsed, dict):
+        kind = str(parsed.get("type") or parsed.get("decision_type") or "").strip()
         parts = [kind] if kind else []
-        for key in ("sub_type", "scene", "reason", "desc", "message", "name"):
-            value = decision.get(key)
+        for key in ("subtype", "sub_type", "from", "scene", "reason", "desc", "message", "name"):
+            value = parsed.get(key)
             if isinstance(value, (str, int, float)) and str(value).strip():
                 parts.append("%s:%s" % (key, str(value).strip()[:48]))
-                break
+                if len(parts) >= 3:
+                    break
         if not parts:
             try:
-                parts.append(json.dumps(decision, ensure_ascii=False)[:100])
+                parts.append(json.dumps(parsed, ensure_ascii=False)[:100])
             except (TypeError, ValueError):
-                parts.append(str(decision)[:100])
+                parts.append(str(parsed)[:100])
         return " ".join(parts)[:120]
-    return str(decision)[:120]
+    return str(parsed)[:120]
+
+
+def _is_target_closed_error(exc: BaseException) -> bool:
+    """True when Playwright reports that a page, context, or browser died."""
+    name = type(exc).__name__.lower()
+    if "targetclosed" in name:
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "context has been closed",
+            "connection closed while reading from the driver",
+            "pipe closed",
+        )
+    )
 
 
 def _needs_image_prefix(prompt: str) -> bool:
@@ -211,14 +268,15 @@ BUILD_IMAGE_BODY_JS = r"""
     }));
   const now = Date.now();
   const newConversation = !conversationId;
-  const messageText = "生成图片：" + prompt;
+  const cleanPrompt = /^(?:生成图片[：:])\s*/.test(prompt) ? prompt.replace(/^(?:生成图片[：:])\s*/, "") : prompt;
+  const messageText = "生成图片：" + cleanPrompt;
   const abilityParam = JSON.stringify({
     ability_param: {
       model: model,
       ratio: ratio || "auto",
       transparent: "false",
       input_box_content: {
-        user_input_content: prompt,
+        user_input_content: cleanPrompt,
         reply_message_format: "生成图片：%s"
       }
     },
@@ -434,17 +492,24 @@ START_FETCH_JS = r"""
       }
       const reader = r.body.getReader();
       const dec = new TextDecoder();
+      let sseTail = "";
+      const endEventRe = /(?:^|\r?\n)event:\s*(?:SSE_REPLY_END|STREAM_ERROR)(?:\r?\n|$)/;
       while (true) {
         const {done, value} = await reader.read();
         if (done) break;
         const piece = dec.decode(value, {stream: true});
         state.body += piece;
         state.chunks += 1;
-        if (!state.endedEventAt &&
-            (piece.indexOf("SSE_REPLY_END") >= 0 || piece.indexOf("STREAM_ERROR") >= 0)) {
-          state.endedEventAt = Date.now();
+        if (!state.endedEventAt) {
+          sseTail = (sseTail + piece).slice(-256);
+          if (endEventRe.test(sseTail)) {
+            state.endedEventAt = Date.now();
+          }
         }
-        if (state.body.length > 4000000) break;
+        if (state.body.length > 4000000) {
+          try { ctrl.abort("size_limit"); } catch (e) {}
+          break;
+        }
       }
       state.body += dec.decode();
     } catch (e) {
@@ -480,6 +545,18 @@ POLL_FETCH_JS = r"""
     offset: total,
     delta: delta
   };
+}
+"""
+
+ABORT_FETCH_JS = r"""
+({reqId, reason}) => {
+  const s = window.__dbfetch;
+  if (s && (!reqId || s.id === reqId) && s.ctrl) {
+    try { s.ctrl.abort(reason || "cancelled"); } catch (e) {}
+    s.done = true;
+    return true;
+  }
+  return false;
 }
 """
 
@@ -570,24 +647,34 @@ def extract_images(events: list[dict]) -> list[dict]:
     """Pull generated images out of the SSE stream (both block 2074 and 10084)."""
     found: dict[str, dict] = {}
 
-    def take(image: dict, item_id: str | None) -> None:
+    def take(image: dict, item_id: str | None, *, from_creation: bool = False) -> None:
         if not isinstance(image, dict):
             return
-        ori = image.get("image_ori") or {}
+        ori = image.get("image_ori") or image.get("image_ori_raw") or {}
+        preview = image.get("image_preview") or {}
         thumb = image.get("image_thumb") or {}
-        url = ori.get("url") or thumb.get("url")
+        ori_url = ori.get("url") or preview.get("url")
+        url = ori_url or thumb.get("url")
         if not url:
             return
-        width = ori.get("width") or thumb.get("width")
-        height = ori.get("height") or thumb.get("height")
-        if not width or not height:
-            return
+        width = ori.get("width") or preview.get("width") or thumb.get("width") or 0
+        height = ori.get("height") or preview.get("height") or thumb.get("height") or 0
+        # Only drop dimension-less thumbnails inside creation_block; outside creation_block,
+        # ignore avatars/icons (e.g. 320x320 bot avatars with missing metadata) unless
+        # they carry rc_gen_image or real generated-image dimensions (>= 400px).
+        if from_creation:
+            if not ori_url and (not width or not height):
+                return
+        else:
+            is_gen_url = "rc_gen_image" in url
+            if not is_gen_url and (width < 400 or height < 400):
+                return
         key = image.get("key") or item_id or url
         found[key] = {
             "url": url,
             "key": image.get("key"),
-            "width": width,
-            "height": height,
+            "width": width or None,
+            "height": height or None,
             "id": item_id,
         }
 
@@ -595,12 +682,12 @@ def extract_images(events: list[dict]) -> list[dict]:
         if isinstance(node, dict):
             image = node.get("image")
             if isinstance(image, dict):
-                take(image, node.get("id"))
+                take(image, node.get("id"), from_creation=False)
             creation = node.get("creation_block")
             if isinstance(creation, dict):
                 for item in creation.get("creations") or []:
                     if isinstance(item, dict):
-                        take(item.get("image") or {}, item.get("id"))
+                        take(item.get("image") or {}, item.get("id"), from_creation=True)
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -646,8 +733,25 @@ def _event_text_pieces(ev: dict) -> tuple[list[str], list[str], str]:
     return blocks, deltas, brief
 
 
+def _merge_block_pieces(pieces: list[str]) -> str:
+    """Merge content_block/patch_op pieces without duplicating full-snapshot updates."""
+    acc = ""
+    for piece in pieces:
+        if not piece:
+            continue
+        if not acc:
+            acc = piece
+        elif piece == acc or piece in acc:
+            continue
+        elif piece.startswith(acc):
+            acc = piece
+        else:
+            acc += piece
+    return acc
+
+
 def extract_text(events: list[dict]) -> str:
-    """Collect the assistant's reply from SSE events."""
+    """Collect the assistant's reply from SSE events without duplicating delta + block text."""
     deltas: list[str] = []
     blocks: list[str] = []
     brief = ""
@@ -657,7 +761,12 @@ def extract_text(events: list[dict]) -> str:
         deltas.extend(d)
         if br:
             brief = br
-    body = "".join(blocks) + "".join(deltas)
+    # Doubao frequently streams CHUNK_DELTA and ALSO mirrors the same text inside
+    # patch_op/content_block snapshots. Prefer CHUNK_DELTA when present; otherwise
+    # deduplicate block snapshots.
+    if deltas:
+        return "".join(deltas)
+    body = _merge_block_pieces(blocks)
     return body or brief
 
 
@@ -704,12 +813,15 @@ def extract_conv_meta(events: list[dict]) -> tuple[str, str]:
 def _is_risk_error(err: dict) -> bool:
     code = err.get("code")
     msg = str(err.get("message") or "").lower()
-    decision = err.get("decision") or {}
-    if code == 710022004:
+    decision = _parse_decision(err.get("decision"))
+    if code in (710022004, 710022002):
         return True
     if isinstance(decision, dict) and decision.get("type") == "verify":
         return True
-    return "rate limit" in msg or "verify" in msg
+    return any(
+        kw in msg
+        for kw in ("rate limit", "verify", "访问频繁", "请求过于频繁", "操作过于频繁", "限流")
+    )
 
 
 class WorkerPage:
@@ -720,27 +832,47 @@ class WorkerPage:
         self.page = page
         self.context = None
         self.responses: list = []
+        self.fallback_responses: list = []
+        self.finished_req_ids: set[int] = set()
         self.query_template: dict[str, str] | None = None
+        self.query_template_passive: bool = False
+        self.web_tab_id: str = str(uuid.uuid4())
         self.bot_id: str = ""
         self.work_mode = False
         self.effort: str | None = None
         self.turns = 0
         self.thread_turns: int = 0
         self.thread_kind: str | None = None
+        self.thread_key: str = ""
         self.fetch_conv_id: str = ""
         self.fetch_section_id: str = ""
         self.fetch_thread_turns: int = 0
+        self.fetch_thread_kind: str | None = None
+        self.fetch_thread_key: str = ""
         self.busy = False
         self.pending_prompt: str | None = None
         self.active_task_id: str | None = None
         self.active_mode: str | None = None
         self.active_model: str | None = None
         self.active_started: float | None = None
+        self.last_used_at: float = time.time()
         # UI image guard: expected {"model", "ratio"} for the next completion
         # request; the route handler aborts the request when it does not match.
         self.ui_guard: dict | None = None
         self.ui_guard_violation: str | None = None
         self.ui_guard_seen: tuple[str, str] | None = None
+
+    def reset_fetch_thread(self) -> None:
+        self.fetch_conv_id = ""
+        self.fetch_section_id = ""
+        self.fetch_thread_turns = 0
+        self.fetch_thread_kind = None
+        self.fetch_thread_key = ""
+
+    def reset_ui_thread(self) -> None:
+        self.thread_kind = None
+        self.thread_turns = 0
+        self.thread_key = ""
 
 
 class DoubaoWorker:
@@ -754,6 +886,7 @@ class DoubaoWorker:
                  auto_restart: bool = True,
                  reuse_conversation: bool = False,
                  reuse_max_turns: int = 20,
+                 inject_single_image_guard: bool = True,
                  user_data_dir: str | None = DEFAULT_USER_DATA_DIR):
         self._session = session
         self._headless = headless
@@ -764,6 +897,7 @@ class DoubaoWorker:
         self.auto_restart = auto_restart
         self.reuse_conversation = bool(reuse_conversation)
         self.reuse_max_turns = max(0, int(reuse_max_turns))
+        self.inject_single_image_guard = bool(inject_single_image_guard)
         # Persistent profile keeps device_id/fp/cookies across restarts, which is
         # the single biggest factor in avoiding 710022004.
         self._user_data_dir = user_data_dir or DEFAULT_USER_DATA_DIR
@@ -781,9 +915,11 @@ class DoubaoWorker:
         self._slots: list[WorkerPage] = []
         self._inflight: list[dict] = []
         self._query_template: dict[str, str] | None = None
+        self._query_template_passive: bool = False
         self._bot_id: str = DEFAULT_BOT_ID
         # Set when fetch trips 710022004; while now < this, auto mode uses UI.
         self._fetch_blocked_until: float = 0.0
+        self._next_grow_at: float = 0.0
 
         self.state: str = "stopped"   # stopped | starting | ready | crashed
         self.started_at: float | None = None
@@ -830,7 +966,8 @@ class DoubaoWorker:
     def update_runtime_options(self, *, transport: str | None = None,
                                auto_restart: bool | None = None,
                                reuse_conversation: bool | None = None,
-                               reuse_max_turns: int | None = None) -> None:
+                               reuse_max_turns: int | None = None,
+                               inject_single_image_guard: bool | None = None) -> None:
         if transport in ("auto", "fetch", "ui"):
             self.transport = transport
         if auto_restart is not None:
@@ -839,6 +976,11 @@ class DoubaoWorker:
             self.reuse_conversation = bool(reuse_conversation)
         if reuse_max_turns is not None:
             self.reuse_max_turns = max(0, int(reuse_max_turns))
+        if inject_single_image_guard is not None:
+            self.inject_single_image_guard = bool(inject_single_image_guard)
+
+    def clear_fetch_bypass(self) -> None:
+        self._fetch_blocked_until = 0.0
 
     def status_snapshot(self) -> dict:
         now = time.time()
@@ -849,12 +991,14 @@ class DoubaoWorker:
                 "busy": s.busy,
                 "has_identity": bool(s.query_template or self._query_template),
                 "turns": s.turns,
-                "thread_turns": s.thread_turns,
+                "thread_turns": max(s.thread_turns, s.fetch_thread_turns),
+                "fetch_thread_turns": s.fetch_thread_turns,
                 "work_mode": s.work_mode,
                 "task_id": s.active_task_id,
                 "mode": s.active_mode,
                 "model": s.active_model,
                 "elapsed_s": round(now - s.active_started, 1) if s.busy and s.active_started else 0,
+                "idle_s": 0 if s.busy else int(max(0.0, now - s.last_used_at)),
             })
         with self._queue_lock:
             queued = len(self._queue)
@@ -868,6 +1012,8 @@ class DoubaoWorker:
             "reuse_max_turns": self.reuse_max_turns,
             "fetch_bypass_remaining_s": max(0, int(self._fetch_blocked_until - now)),
             "persistent_profile": getattr(self, "_persistent", True),
+            "dynamic_tabs": True,
+            "idle_reap_seconds": int(EXTRA_TAB_IDLE_SECONDS),
             "tabs_open": len(slots),
             "tabs_target": self._page_count,
             "tabs_busy": sum(1 for s in slots if s["busy"]),
@@ -892,11 +1038,15 @@ class DoubaoWorker:
                  reasoning_effort: int | None = None,
                  n: int = 1,
                  on_delta: Callable[[str], None] | None = None,
-                 request_id: str | None = None) -> dict:
+                 request_id: str | None = None,
+                 user: str = "",
+                 fresh_conversation: bool = False,
+                 cancel_event: threading.Event | None = None) -> dict:
         """Run one turn and return {events, images, text, raw_length, transport}."""
         if not self._thread or not self._thread.is_alive():
             raise DoubaoError("浏览器工作进程未运行")
         done = threading.Event()
+        cancel = cancel_event or threading.Event()
         task = {
             "id": request_id or uuid.uuid4().hex[:10],
             "prompt": prompt,
@@ -911,6 +1061,9 @@ class DoubaoWorker:
             "reasoning_effort": reasoning_effort,
             "n": max(1, int(n or 1)),
             "on_delta": on_delta,
+            "user": (user or "").strip(),
+            "fresh_conversation": bool(fresh_conversation),
+            "_cancel": cancel,
             "result": None,
             "error": None,
             "error_code": None,
@@ -918,14 +1071,35 @@ class DoubaoWorker:
             "error_transport": "",
             "error_decision": None,
         }
+        entry = (task, done)
         with self._queue_lock:
-            self._queue.append((task, done))
+            self._queue.append(entry)
 
         outer = timeout + PREP_ALLOWANCE + GRACE_SECONDS + 60
-        if not done.wait(outer):
-            raise DoubaoError(
-                "TIMEOUT_MAY_HAVE_IMAGE: 请求超过 %.0f 秒仍未结束。"
-                "豆包后台可能仍在继续出图并消耗积分，请先检查对话记录，不要盲目重试。" % outer)
+        deadline = time.time() + outer
+        while not done.wait(0.5):
+            if cancel.is_set():
+                with self._queue_lock:
+                    try:
+                        self._queue.remove(entry)
+                        raise DoubaoError("客户端已取消请求")
+                    except ValueError:
+                        pass
+            if time.time() >= deadline:
+                cancel.set()
+                removed_from_queue = False
+                with self._queue_lock:
+                    try:
+                        self._queue.remove(entry)
+                        removed_from_queue = True
+                    except ValueError:
+                        pass
+                if removed_from_queue:
+                    raise DoubaoError(
+                        "请求排队等待超过 %.0f 秒已自动取消（未提交给豆包，未消耗额度或积分）。" % outer)
+                raise DoubaoError(
+                    "TIMEOUT_MAY_HAVE_IMAGE: 请求超过 %.0f 秒仍未结束。"
+                    "豆包后台可能仍在继续出图并消耗积分，请先检查对话记录，不要盲目重试。" % outer)
         if task["error"]:
             raise DoubaoError(task["error"], code=task.get("error_code"),
                               risk_control=bool(task.get("risk_control")),
@@ -963,6 +1137,7 @@ class DoubaoWorker:
                     break
                 self.restart_count += 1
                 self.last_error = None
+        self._fail_inflight("服务已停止")
         self._shutdown_browser()
         if self._stop.is_set():
             self.state = "stopped"
@@ -986,12 +1161,14 @@ class DoubaoWorker:
             self._persistent = False
         else:
             self._persistent = True
-        self._log("正在启动 Camoufox 浏览器 (无头=%s, 目标标签页=%d, 持久化 Profile=%s)"
+        self._log("正在启动 Camoufox 浏览器 (无头=%s, 动态并发上限=%d页/平时保活1页, 持久化 Profile=%s)"
                   % (self._headless, self._page_count,
                      self._user_data_dir if self._persistent else "关闭"))
         self._slots.clear()
         self._inflight.clear()
         self._query_template = None
+        self._next_grow_at = 0.0
+        mem_prefs = dict(CAMOUFOX_MEMORY_PREFS)
         if self._persistent:
             driver = None
             try:
@@ -1002,6 +1179,7 @@ class DoubaoWorker:
                     geoip=False,
                     humanize=True,
                     locale="zh-CN",
+                    firefox_user_prefs=mem_prefs,
                     **extra_kwargs,
                 )
                 # persistent_context=True: __enter__ yields a BrowserContext, not
@@ -1024,6 +1202,7 @@ class DoubaoWorker:
             self._playwright = Camoufox(headless=self._headless,
                                         geoip=False,
                                         humanize=True, locale="zh-CN",
+                                        firefox_user_prefs=mem_prefs,
                                         **extra_kwargs)
             self._browser = self._playwright.__enter__()
             self._context = self._browser.new_context()
@@ -1126,20 +1305,54 @@ class DoubaoWorker:
         slot.page.wait_for_timeout(random.randint(600, 1200))
 
     def _seed_cookies(self, ctx) -> None:
+        if ctx is None:
+            return
+        new_cookies = self._session.get("host_cookies") or []
+        new_sid = str((self._session.get("cookies") or {}).get("sessionid") or "").strip()
+        if new_sid:
+            try:
+                existing = ctx.cookies(["https://www.doubao.com"])
+                old_sid = next((c.get("value") for c in existing if c.get("name") == "sessionid"), "")
+                if old_sid and old_sid != new_sid:
+                    try:
+                        ctx.clear_cookies(domain="doubao.com")
+                    except TypeError:
+                        ctx.clear_cookies()
+                    self._log("检测到登录账号变化，已清理持久化 Profile 中的旧账号 Cookie")
+            except Exception:
+                pass
         payload = []
-        for cookie in self._session.get("host_cookies", []):
+        for cookie in new_cookies:
+            host = str(cookie.get("host") or ".doubao.com").strip()
+            name = str(cookie.get("name") or "").strip()
+            if not name:
+                continue
             payload.append({
-                "name": cookie["name"],
-                "value": cookie["value"],
-                "domain": cookie["host"] if cookie["host"].startswith(".") else "." + cookie["host"],
+                "name": name,
+                "value": str(cookie.get("value") or ""),
+                "domain": host if host.startswith(".") else "." + host,
                 "path": cookie.get("path") or "/",
-                "secure": cookie.get("secure", True),
-                "httpOnly": cookie.get("httpOnly", False),
+                "secure": bool(cookie.get("secure", True)),
+                "httpOnly": bool(cookie.get("httpOnly", False)),
                 "sameSite": "Lax",
             })
-        if payload and ctx is not None:
+        if not payload:
+            return
+        injected = 0
+        try:
             ctx.add_cookies(payload)
-        self._log("已注入 %d 条 Cookie" % len(payload))
+            injected = len(payload)
+        except Exception as batch_exc:
+            for item in payload:
+                try:
+                    ctx.add_cookies([item])
+                    injected += 1
+                except Exception:
+                    pass
+            self._log("批量注入 Cookie 部分异常 (%s)，已逐条成功注入 %d/%d 条"
+                      % (batch_exc, injected, len(payload)))
+            return
+        self._log("已注入 %d 条 Cookie" % injected)
 
     def _dismiss_overlays(self, slot: WorkerPage | None = None) -> None:
         target = (slot or self._slots[0]).page if self._slots else None
@@ -1154,17 +1367,70 @@ class DoubaoWorker:
         except Exception:
             pass
 
+    _PASSIVE_QUERY_KEYS = {
+        "aid", "device_id", "device_platform", "doubao_device_platform",
+        "doubao_pc_version", "fp", "language", "os", "pc_version",
+        "pkg_type", "real_aid", "region", "samantha_web", "sys_region",
+        "tea_uuid", "tz_name", "use-olympus-account", "version_code",
+        "web_id", "web_platform", "web_tab_id",
+    }
+
+    def _get_fp_cookie(self, ctx=None) -> str:
+        """ByteDance's completion query `fp` equals the `s_v_web_id` cookie."""
+        fp = str((self._session.get("cookies") or {}).get("s_v_web_id") or "").strip()
+        if not fp and ctx is not None:
+            try:
+                for c in ctx.cookies(["https://www.doubao.com"]):
+                    if c.get("name") == "s_v_web_id" and c.get("value"):
+                        fp = str(c["value"]).strip()
+                        break
+            except Exception:
+                pass
+        return fp
+
     def _install_recorder(self, slot: WorkerPage) -> None:
         """Record the query string & bot_id of the page's own completion request."""
 
         def on_request(req):
-            if "/chat/completion" not in req.url or not req.post_data:
+            url = req.url or ""
+            is_completion = "/chat/completion" in url and bool(req.post_data)
+            if not is_completion:
+                # Passively harvest core device identity from Doubao's boot API
+                # requests (which carry device_id/web_id/tea_uuid/version_code)
+                # combined with the s_v_web_id cookie (= fp), so cold starts do
+                # not need a synthetic warmup turn.
+                if (not slot.query_template or slot.query_template_passive) and "www.doubao.com/" in url:
+                    sp = urlsplit(url)
+                    if "device_id=" in sp.query and "version_code=" in sp.query:
+                        raw_params = {k: v[0] for k, v in parse_qs(sp.query).items()}
+                        fp_val = raw_params.get("fp") or self._get_fp_cookie(slot.context)
+                        if raw_params.get("device_id") and raw_params.get("version_code") and fp_val:
+                            filtered = {
+                                k: v for k, v in raw_params.items()
+                                if k in self._PASSIVE_QUERY_KEYS and v
+                            }
+                            filtered["fp"] = fp_val
+                            filtered.setdefault("aid", raw_params.get("aid") or "497858")
+                            filtered.setdefault("samantha_web", "1")
+                            filtered.setdefault("use-olympus-account", "1")
+                            filtered.setdefault("tz_name", "Asia/Shanghai")
+                            slot.query_template = filtered
+                            slot.query_template_passive = True
+                            if filtered.get("web_tab_id"):
+                                slot.web_tab_id = filtered["web_tab_id"]
+                            if self._query_template is None or self._query_template_passive:
+                                self._query_template = filtered
+                                self._query_template_passive = True
                 return
-            sp = urlsplit(req.url)
+            sp = urlsplit(url)
             params = {k: v[0] for k, v in parse_qs(sp.query).items() if k != "a_bogus"}
             if "device_id" in params and "fp" in params:
                 slot.query_template = params
+                slot.query_template_passive = False
+                if params.get("web_tab_id"):
+                    slot.web_tab_id = params["web_tab_id"]
                 self._query_template = params
+                self._query_template_passive = False
             bid = _bot_id_from_body(req.post_data)
             if bid:
                 slot.bot_id = bid
@@ -1183,8 +1449,16 @@ class DoubaoWorker:
             if wanted and raw:
                 got = _norm_prompt(_text_from_body(raw))
                 if got and wanted not in got and got not in wanted:
+                    # Keep unmatched POST completion responses on this exclusive busy tab
+                    # as a fallback in case the editor normalized punctuation or whitespace.
+                    if resp.request.method == "POST":
+                        slot.fallback_responses.append(resp)
                     return
             slot.responses.append(resp)
+
+        def on_request_done(req):
+            if "/chat/completion" in (req.url or ""):
+                slot.finished_req_ids.add(id(req))
 
         def on_route(route):
             req = route.request
@@ -1216,6 +1490,8 @@ class DoubaoWorker:
 
         slot.page.on("request", on_request)
         slot.page.on("response", on_response)
+        slot.page.on("requestfinished", on_request_done)
+        slot.page.on("requestfailed", on_request_done)
         try:
             slot.page.route("**/chat/completion**", on_route)
         except Exception as exc:
@@ -1252,32 +1528,150 @@ class DoubaoWorker:
 
     # -- main dispatch loop ------------------------------------------------
 
+    def _page_is_closed(self, slot: WorkerPage) -> bool:
+        try:
+            return bool(slot.page.is_closed())
+        except Exception:
+            return True
+
+    def _recover_dead_slot(self, slot: WorkerPage, exc: BaseException) -> None:
+        """Recover a closed primary tab in place, or drop an extra on-demand tab."""
+        idx = slot.index
+        if slot in self._slots:
+            self._slots.remove(slot)
+        if self._context is None:
+            raise exc
+        if idx > 0 and self._slots:
+            self._log(
+                "检测到副标签页 %d 已关闭或断开 (%s)，已从池中移除（下次并发时按需重建）"
+                % (idx + 1, type(exc).__name__)
+            )
+            return
+        self._log("检测到标签页 %d 已关闭或断开 (%s)，正在尝试重建…" % (idx + 1, type(exc).__name__))
+        try:
+            replacement = self._open_slot(idx)
+            self._slots.append(replacement)
+            self._slots.sort(key=lambda s: s.index)
+            self._log("标签页 %d 重建完成" % (idx + 1))
+        except Exception as reopen_exc:
+            self._log("浏览器上下文已失效，触发自动重启恢复: %s" % reopen_exc)
+            raise reopen_exc from exc
+
+    def _close_extra_slot(self, slot: WorkerPage, idle_for: float) -> None:
+        """Close an idle extra on-demand tab to reclaim browser memory."""
+        if slot in self._slots:
+            self._slots.remove(slot)
+        try:
+            if not slot.page.is_closed():
+                slot.page.close()
+        except Exception:
+            pass
+        self._log(
+            "副标签页 %d 已空闲 %.0f 秒，已自动关闭回收内存（当前保活 %d/%d 页）"
+            % (slot.index + 1, idle_for, len(self._slots), self._page_count)
+        )
+
+    def _has_live_queued_task(self) -> bool:
+        """Drop cancelled tasks at queue head and report if a live task is waiting."""
+        with self._queue_lock:
+            while self._queue:
+                cand_task, cand_done = self._queue[0]
+                cancel_ev = cand_task.get("_cancel")
+                if cancel_ev is not None and cancel_ev.is_set():
+                    self._queue.pop(0)
+                    cand_task["error"] = "请求已取消"
+                    cand_done.set()
+                    continue
+                return True
+        return False
+
+    def _pick_idle_slot(self, idle: list[WorkerPage], task: dict) -> WorkerPage:
+        """Choose the best idle tab using conversation & mode affinity."""
+        work = bool(task.get("work"))
+        target_kind = "work" if work else ("image" if task.get("image_model") else "chat")
+        conv_key = (task.get("user") or "").strip()
+        want_reuse = self.reuse_conversation and target_kind in ("work", "image") and not task.get("fresh_conversation")
+
+        def score(s: WorkerPage) -> tuple[int, int, int, int]:
+            # Lower tuple wins.
+            exact_thread = 1
+            if want_reuse:
+                if (s.fetch_conv_id and s.fetch_thread_kind == target_kind and s.fetch_thread_key == conv_key) or (
+                    s.thread_kind == target_kind and s.thread_key == conv_key
+                ):
+                    exact_thread = 0
+            mode_match = 0 if (s.work_mode == work) else 1
+            has_id = 0 if (s.query_template and not s.query_template_passive) else (1 if s.query_template else 2)
+            return (exact_thread, mode_match, has_id, s.turns)
+
+        return min(idle, key=score)
+
     def _loop(self) -> None:
         """Dispatch queued turns across tabs, interleaving polling phases."""
         while not self._stop.is_set():
-            # Grow the tab pool lazily when idle so cold start stays fast.
-            if (len(self._slots) < self._page_count and not self._inflight
-                    and not self._queue):
-                try:
-                    idx = len(self._slots)
-                    slot = self._open_slot(idx)
-                    self._slots.append(slot)
-                    self._log("并发标签页已扩展至 %d/%d" % (len(self._slots), self._page_count))
-                except Exception as exc:
-                    self._log("扩展标签页失败: %s" % exc)
-                    if self._stop.wait(5):
-                        break
+            # Prune any idle tab whose underlying Playwright page died unexpectedly.
+            for slot in list(self._slots):
+                if not slot.busy and self._page_is_closed(slot):
+                    self._recover_dead_slot(slot, RuntimeError("TargetClosedError: tab closed while idle"))
 
-            # Admit queued work onto idle tabs.
+            # Reap idle extra tabs (index > 0) after EXTRA_TAB_IDLE_SECONDS so memory
+            # drops back to 1 warm tab between bursts while keeping tab #1 instant.
+            if len(self._slots) > 1 and not self._has_live_queued_task():
+                now_ts = time.time()
+                for extra in list(self._slots):
+                    if len(self._slots) <= 1:
+                        break
+                    if extra.index == 0 or extra.busy:
+                        continue
+                    idle_for = now_ts - extra.last_used_at
+                    if idle_for >= EXTRA_TAB_IDLE_SECONDS:
+                        self._close_extra_slot(extra, idle_for)
+
+            # Admit queued work onto idle tabs; open extra tabs strictly on demand
+            # when all existing tabs are busy and concurrent requests are queued.
             while True:
                 idle = [s for s in self._slots if not s.busy]
+                if (
+                    not idle
+                    and len(self._slots) < self._page_count
+                    and time.time() >= self._next_grow_at
+                    and self._has_live_queued_task()
+                ):
+                    try:
+                        existing_indices = {s.index for s in self._slots}
+                        idx = next(
+                            (i for i in range(self._page_count) if i not in existing_indices),
+                            len(self._slots),
+                        )
+                        self._log("检测到并发排队，正在按需开启标签页 %d/%d…" % (idx + 1, self._page_count))
+                        new_slot = self._open_slot(idx)
+                        self._slots.append(new_slot)
+                        self._slots.sort(key=lambda s: s.index)
+                        idle = [s for s in self._slots if not s.busy]
+                        self._log("按需标签页 %d 已就绪（当前 %d/%d 页）" % (idx + 1, len(self._slots), self._page_count))
+                    except Exception as exc:
+                        if _is_target_closed_error(exc):
+                            raise
+                        self._next_grow_at = time.time() + 10.0
+                        self._log("按需扩展标签页失败（10秒后重试）: %s" % exc)
+                        break
+                if not idle:
+                    break
                 task = None
+                done = None
                 with self._queue_lock:
-                    if self._queue and idle:
-                        task, done = self._queue.pop(0)
+                    while self._queue and idle:
+                        cand_task, cand_done = self._queue.pop(0)
+                        cancel_ev = cand_task.get("_cancel")
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            cand_task["error"] = "请求已取消"
+                            cand_done.set()
+                            continue
+                        task, done = cand_task, cand_done
+                        break
                 if task is None:
                     break
-                slot = idle[0]
+                slot = self._pick_idle_slot(idle, task)
                 slot.busy = True
                 slot.active_task_id = task["id"]
                 slot.active_model = ("work" if task.get("work")
@@ -1300,6 +1694,8 @@ class DoubaoWorker:
                     self._release_slot(slot)
                     task["error"] = "%s: %s" % (type(exc).__name__, exc)
                     done.set()
+                    if _is_target_closed_error(exc):
+                        self._recover_dead_slot(slot, exc)
 
             if not self._inflight:
                 time.sleep(0.05)
@@ -1308,6 +1704,7 @@ class DoubaoWorker:
             # Advance every in-flight turn one step.
             for task in list(self._inflight):
                 slot = task["_slot"]
+                fatal_exc: BaseException | None = None
                 try:
                     finished = self._poll_turn(slot, task)
                 except DoubaoError as exc:
@@ -1320,23 +1717,25 @@ class DoubaoWorker:
                 except Exception as exc:  # noqa: BLE001
                     finished = True
                     task["error"] = "%s: %s" % (type(exc).__name__, exc)
+                    if _is_target_closed_error(exc):
+                        fatal_exc = exc
                 if finished:
                     if task.get("error"):
                         if task.get("_mode") == "ui":
-                            slot.thread_kind = None
-                            slot.thread_turns = 0
+                            slot.reset_ui_thread()
                         elif task.get("_mode") == "fetch" and task.get("_reused_fetch"):
-                            slot.fetch_conv_id = ""
-                            slot.fetch_section_id = ""
-                            slot.fetch_thread_turns = 0
+                            slot.reset_fetch_thread()
                     self._inflight.remove(task)
                     self._release_slot(slot)
                     task["_done"].set()
+                    if fatal_exc is not None:
+                        self._recover_dead_slot(slot, fatal_exc)
             time.sleep(0.18)
 
     @staticmethod
     def _release_slot(slot: WorkerPage) -> None:
         slot.busy = False
+        slot.last_used_at = time.time()
         slot.pending_prompt = None
         slot.active_task_id = None
         slot.active_mode = None
@@ -1399,20 +1798,38 @@ class DoubaoWorker:
             raise DoubaoError("页面尚未生成设备身份 (device_id/fp)，请刷新登录态或改用 auto 模式")
 
         bot_id = slot.bot_id or self._bot_id or DEFAULT_BOT_ID
-        url = DOUBAO_COMPLETION_URL + "?" + urlencode(query)
+        # Give each tab its own web_tab_id so parallel fetches do not collide
+        # on the same tab fingerprint under shark_admin risk control.
+        query_params = dict(query)
+        if slot.web_tab_id:
+            query_params["web_tab_id"] = slot.web_tab_id
+        url = DOUBAO_COMPLETION_URL + "?" + urlencode(query_params)
 
+        target_kind = "work" if task.get("work") else ("image" if task.get("image_model") else "chat")
+        conv_key = (task.get("user") or "").strip()
         conv_id = task.get("conversation_id") or ""
         sec_id = task.get("section_id") or ""
         task["_reused_fetch"] = False
-        if self.reuse_conversation and (task.get("work") or task.get("image_model")) and not conv_id:
-            if slot.fetch_conv_id and (self.reuse_max_turns == 0 or slot.fetch_thread_turns < self.reuse_max_turns):
+        if (
+            self.reuse_conversation
+            and target_kind in ("work", "image")
+            and not conv_id
+            and not task.get("fresh_conversation")
+        ):
+            same_bucket = (
+                slot.fetch_thread_kind == target_kind
+                and slot.fetch_thread_key == conv_key
+            )
+            within_limit = (
+                self.reuse_max_turns == 0
+                or slot.fetch_thread_turns < self.reuse_max_turns
+            )
+            if slot.fetch_conv_id and same_bucket and within_limit:
                 conv_id = slot.fetch_conv_id
                 sec_id = slot.fetch_section_id
                 task["_reused_fetch"] = True
             else:
-                slot.fetch_conv_id = ""
-                slot.fetch_section_id = ""
-                slot.fetch_thread_turns = 0
+                slot.reset_fetch_thread()
 
         if task.get("work"):
             effort = task.get("reasoning_effort") or WORK_REASONING_EFFORT
@@ -1423,6 +1840,8 @@ class DoubaoWorker:
                 single_image=(task.get("n", 1) <= 1),
                 work=True,
                 ui_mode=False,
+                inject_guard=self.inject_single_image_guard,
+                preserve_newlines=True,
             )
             body = slot.page.evaluate(BUILD_WORK_BODY_JS, {
                 "conversationId": conv_id,
@@ -1440,6 +1859,8 @@ class DoubaoWorker:
                 single_image=(task.get("n", 1) <= 1),
                 work=False,
                 ui_mode=False,
+                inject_guard=self.inject_single_image_guard,
+                preserve_newlines=True,
             )
             body = slot.page.evaluate(BUILD_IMAGE_BODY_JS, {
                 "prompt": img_prompt,
@@ -1466,15 +1887,45 @@ class DoubaoWorker:
             "timeoutMs": timeout_ms,
             "reqId": req_id,
         })
+        slot.turns += 1
         task["_req_id"] = req_id
         task["_offset"] = 0
         task["_sse_buf"] = ""
         task["_sse_scan_pos"] = 0
+        task["_saw_chunk_delta"] = False
+        task["_emitted_text"] = ""
         task["_started"] = time.time()
 
-    def _emit_stream_deltas(self, task: dict) -> None:
+    def _emit_events_delta(self, task: dict, events: list[dict]) -> None:
         cb = task.get("on_delta")
         if cb is None:
+            return
+        for ev in events:
+            blocks, deltas, _ = _event_text_pieces(ev)
+            if deltas:
+                task["_saw_chunk_delta"] = True
+                for piece in deltas:
+                    if not piece:
+                        continue
+                    task["_emitted_text"] = task.get("_emitted_text", "") + piece
+                    try:
+                        cb(piece)
+                    except Exception:
+                        pass
+            elif blocks and not task.get("_saw_chunk_delta"):
+                prev = task.get("_emitted_text", "")
+                merged = _merge_block_pieces(([prev] if prev else []) + blocks)
+                if len(merged) > len(prev) and merged.startswith(prev):
+                    new_part = merged[len(prev):]
+                    task["_emitted_text"] = merged
+                    if new_part:
+                        try:
+                            cb(new_part)
+                        except Exception:
+                            pass
+
+    def _emit_stream_deltas(self, task: dict) -> None:
+        if task.get("on_delta") is None:
             return
         buf = task["_sse_buf"]
         pos = task.get("_sse_scan_pos", 0)
@@ -1483,16 +1934,20 @@ class DoubaoWorker:
             return
         chunk = buf[pos:last_sep]
         task["_sse_scan_pos"] = last_sep + 2
-        for ev in parse_sse(chunk):
-            blocks, deltas, _ = _event_text_pieces(ev)
-            for piece in blocks + deltas:
-                if piece:
-                    try:
-                        cb(piece)
-                    except Exception:
-                        pass
+        self._emit_events_delta(task, parse_sse(chunk))
+
+    def _abort_inpage_fetch(self, slot: WorkerPage, req_id: str, reason: str) -> None:
+        try:
+            slot.page.evaluate(ABORT_FETCH_JS, {"reqId": req_id, "reason": reason})
+        except Exception:
+            pass
 
     def _poll_fetch_turn(self, slot: WorkerPage, task: dict) -> bool:
+        cancel_ev = task.get("_cancel")
+        if cancel_ev is not None and cancel_ev.is_set():
+            self._abort_inpage_fetch(slot, task.get("_req_id") or "", "cancelled")
+            raise DoubaoError("客户端已取消请求", transport="fetch")
+
         state = slot.page.evaluate(POLL_FETCH_JS, {
             "reqId": task["_req_id"],
             "offset": task["_offset"],
@@ -1504,29 +1959,25 @@ class DoubaoWorker:
 
         if not state.get("done"):
             if time.time() > task["_started"] + task["timeout"] + GRACE_SECONDS:
+                self._abort_inpage_fetch(slot, task.get("_req_id") or "", "timeout")
                 raise DoubaoError(
-                    "TIMEOUT_MAY_HAVE_IMAGE: 页面内请求超时 (%.0fs)。" % task["timeout"])
+                    "TIMEOUT_MAY_HAVE_IMAGE: 页面内请求超时 (%.0fs)。" % task["timeout"],
+                    transport="fetch",
+                )
             return False
 
         # Flush any trailing SSE event on completion.
         if task.get("on_delta") and task["_sse_scan_pos"] < len(task["_sse_buf"]):
             tail = task["_sse_buf"][task["_sse_scan_pos"]:]
             task["_sse_scan_pos"] = len(task["_sse_buf"])
-            for ev in parse_sse(tail):
-                blocks, deltas, _ = _event_text_pieces(ev)
-                for piece in blocks + deltas:
-                    if piece:
-                        try:
-                            task["on_delta"](piece)
-                        except Exception:
-                            pass
+            self._emit_events_delta(task, parse_sse(tail))
 
         raw = task["_sse_buf"]
         if state.get("error") and not raw.strip():
             if self._can_fallback_to_ui(task):
                 self._fallback_to_ui(slot, task, state["error"])
                 return False
-            raise DoubaoError("页面内请求失败: %s" % state["error"])
+            raise DoubaoError("页面内请求失败: %s" % state["error"], transport="fetch")
 
         events = parse_sse(raw)
         err = find_error(events)
@@ -1552,25 +2003,35 @@ class DoubaoWorker:
 
         images = extract_images(events)
         reply = extract_text(events)
-        if self.reuse_conversation and (task.get("image_model") or task.get("work")):
-            cid, sid = extract_conv_meta(events)
-            if cid:
-                slot.fetch_conv_id = cid
-                if sid:
-                    slot.fetch_section_id = sid
-                slot.fetch_thread_turns = (slot.fetch_thread_turns + 1) if task.get("_reused_fetch") else 1
+        target_kind = "work" if task.get("work") else ("image" if task.get("image_model") else "chat")
+        conv_key = (task.get("user") or "").strip()
+        if target_kind in ("work", "image"):
+            if not images:
+                # Never keep reusing a conversation where Doubao refused to draw,
+                # got confused by prior context, or hit a transient glitch.
+                slot.reset_fetch_thread()
+            elif self.reuse_conversation:
+                cid, sid = extract_conv_meta(events)
+                if cid:
+                    slot.fetch_conv_id = cid
+                    if sid:
+                        slot.fetch_section_id = sid
+                    slot.fetch_thread_kind = target_kind
+                    slot.fetch_thread_key = conv_key
+                    slot.fetch_thread_turns = (slot.fetch_thread_turns + 1) if task.get("_reused_fetch") else 1
         task["result"] = {
             "events": events,
             "images": images,
             "text": reply,
             "raw_length": len(raw),
             "transport": "fetch",
+            "reused_conversation": bool(task.get("_reused_fetch")),
         }
         return True
 
     def _can_fallback_to_ui(self, task: dict) -> bool:
         return (self.transport == "auto" and not task.get("_retried_ui")
-                and not task.get("on_delta"))
+                and not task.get("_emitted_text"))
 
     def _fallback_to_ui(self, slot: WorkerPage, task: dict, reason: str) -> None:
         self._log("fetch 通道异常 (%s)，自动切换为网页输入重试" % reason)
@@ -1580,11 +2041,19 @@ class DoubaoWorker:
         self._start_ui_turn(slot, task)
 
     @staticmethod
-    def _ratio_note(ratio: str, forced: bool = False, prompt: str = "") -> str:
+    def _has_cjk(text: str) -> bool:
+        return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+    @staticmethod
+    def _ratio_note(ratio: str, forced: bool = False, prompt: str = "", english: bool = False) -> str:
         if not ratio or ratio == "auto":
             return ""
         if not forced and ratio in prompt:
             return ""
+        if english:
+            if forced:
+                return "Aspect ratio override: strictly %s" % ratio
+            return "Aspect ratio: %s" % ratio
         if ratio in {"3:4", "2:3", "9:16", "9:21"}:
             orient = "竖版构图"
         elif ratio in {"4:3", "3:2", "16:9", "21:9"}:
@@ -1600,27 +2069,36 @@ class DoubaoWorker:
         return "画面比例：%s，%s" % (ratio, orient)
 
     @staticmethod
-    def _prompt_with_ratio(prompt: str, ratio: str, forced: bool = False) -> str:
-        text = " ".join((prompt or "").split())
-        note = DoubaoWorker._ratio_note(ratio, forced=forced, prompt=text)
-        if not note:
-            return text
-        return "%s （%s）" % (text, note)
-
-    @staticmethod
     def _prepare_image_prompt(prompt: str, *, ratio: str = "auto",
                               forced: bool = False, single_image: bool = True,
-                              work: bool = False, ui_mode: bool = False) -> str:
-        """Keep image prompts single-line and add strict single-image + ratio guards."""
-        text = " ".join((prompt or "").split())
+                              work: bool = False, ui_mode: bool = False,
+                              inject_guard: bool = True,
+                              preserve_newlines: bool = False) -> str:
+        """Prepare image prompts while optionally preserving line structure and language."""
+        raw = (prompt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if preserve_newlines:
+            lines = [" ".join(line.split()) for line in raw.split("\n")]
+            text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        else:
+            text = " ".join(raw.split())
+
+        english = bool(text) and not DoubaoWorker._has_cjk(text)
         notes: list[str] = []
-        if single_image:
-            # 提示词正文若已自带明确单图声明（如 "Generate ONE single ..."），就不再复读中文单图长句，
-            # 只按需要补最小守卫；没有自带声明的普通请求仍走原来的完整守卫文案。
+        if inject_guard and single_image:
             has_single_guard = bool(
                 re.search(r"(?:Generate\s+ONE\s+single\b|只生成1张|只输出1张)", text, re.I)
             )
-            if has_single_guard:
+            if english:
+                if has_single_guard:
+                    if work:
+                        notes.append("call the image tool once only, no multiple separate images or variants")
+                    else:
+                        notes.append("no multiple separate images or variants")
+                elif work:
+                    notes.append("call the image tool once only, output strictly ONE single complete image, no variants")
+                else:
+                    notes.append("output strictly ONE single complete image, no multiple images or variants")
+            elif has_single_guard:
                 if work:
                     notes.append("仅调用1次生图工具，禁止输出多张独立图片或并列变体")
                 else:
@@ -1629,26 +2107,24 @@ class DoubaoWorker:
                 notes.append("仅调用1次生图工具、严格只输出1张完整成图，禁止输出多张独立图片、候选图或并列变体")
             else:
                 notes.append("严格只输出1张完整成图，禁止输出多张独立图片、候选图或并列变体")
-        ratio_note = DoubaoWorker._ratio_note(ratio, forced=forced, prompt=text)
-        if ratio_note:
-            notes.append(ratio_note)
+        if inject_guard or forced:
+            ratio_note = DoubaoWorker._ratio_note(ratio, forced=forced, prompt=text, english=english)
+            if ratio_note:
+                notes.append(ratio_note)
         if notes:
-            guard = "（%s）" % "；".join(notes)
-            # Tavern 的 combinedPrompt 用 "\n\nAvoid: ..." 拼负面词。守卫若追加到整串末尾，
-            # 就会落进 "Avoid:" 的否定作用域（严格单图 / 画面比例反被模型当成要避免的项），
-            # 必须插在第一个 Avoid: 之前，且不破坏其后的负面词列表。
-            # 边界用「前一字符不是 ASCII 词字符」，这样 "\n\nAvoid:"、" Avoid:"、"画面。Avoid:" 都能命中，
-            # 但 "NoAvoid:" 这类粘在英文单词里的片段不会误判。
+            guard = ("(%s)" % "; ".join(notes)) if english else ("（%s）" % "；".join(notes))
             avoid = re.search(r"(?<![0-9A-Za-z_])Avoid:\s*", text)
             if avoid:
-                head = text[:avoid.start()].strip()
-                tail = text[avoid.start():].strip()
-                text = " ".join(part for part in (head, guard, tail) if part)
+                head = text[:avoid.start()].rstrip()
+                tail = text[avoid.start():].lstrip()
+                sep = "\n" if (preserve_newlines and "\n" in text) else " "
+                text = sep.join(part for part in (head, guard, tail) if part)
             else:
-                text = "%s %s" % (text, guard)
+                sep = "\n" if (preserve_newlines and "\n" in text) else " "
+                text = "%s%s%s" % (text, sep, guard)
 
         if ui_mode and not work:
-            if single_image:
+            if single_image and inject_guard:
                 if text.startswith(("生成图片：", "生成图片:")):
                     text = IMAGE_PROMPT_PREFIX + text[5:].lstrip()
                 elif not text.startswith(_ZH_SINGLE_IMAGE_PREFIXES):
@@ -2012,9 +2488,11 @@ class DoubaoWorker:
         slot.ui_guard_seen = None
 
         limit_ok = (self.reuse_max_turns == 0) or (slot.thread_turns < self.reuse_max_turns)
+        conv_key = (task.get("user") or "").strip()
         in_work_tab = self._work_tab_active(slot)
         same_surface = (
             slot.thread_kind == target_kind
+            and slot.thread_key == conv_key
             and (
                 (work and slot.work_mode and in_work_tab)
                 or (not work and not in_work_tab)
@@ -2024,6 +2502,7 @@ class DoubaoWorker:
             self.reuse_conversation
             and target_kind in ("work", "image")
             and not task.get("conversation_id")
+            and not task.get("fresh_conversation")
             and limit_ok
             and same_surface
         )
@@ -2081,16 +2560,24 @@ class DoubaoWorker:
                 single_image=(task.get("n", 1) <= 1),
                 work=work,
                 ui_mode=not image_skill,
+                inject_guard=self.inject_single_image_guard,
+                preserve_newlines=False,
             )
 
         task["_baseline"] = page.evaluate("""() => Array.from(
             new Set(Array.from(document.querySelectorAll('img'))
               .map(i => i.src).filter(s => /rc_gen_image/.test(s))))""")
         slot.responses.clear()
+        slot.fallback_responses.clear()
+        slot.finished_req_ids.clear()
         task["_quiet"] = 0
         task["_last_tail"] = ""
         task["_grace_used"] = False
+        task["_reused_ui"] = bool(can_reuse)
+        task["_fresh_since"] = 0.0
+        task["_wait_eof_since"] = 0.0
         slot.pending_prompt = prompt_text
+        self._dismiss_overlays(slot)
 
         # Click the composer so Camoufox's humanize=True produces a natural
         # pointer path; fall back to focus() when no usable coordinates exist.
@@ -2100,6 +2587,7 @@ class DoubaoWorker:
                      document.querySelector('textarea') ||
                      document.querySelector('[contenteditable="true"]');
           if (!el) return null;
+          try { el.scrollIntoView({block: 'center', inline: 'nearest'}); } catch (e) {}
           const r = el.getBoundingClientRect();
           if (!r.width || !r.height) return null;
           return {x: r.x + Math.min(r.width / 2, 120), y: r.y + r.height / 2};
@@ -2152,6 +2640,20 @@ class DoubaoWorker:
             page.wait_for_timeout(200)
             page.keyboard.insert_text(prompt_text)
             page.wait_for_timeout(random.randint(450, 900))
+            try:
+                entered2 = page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid="chat_input_input"] textarea') ||
+                             document.querySelector('[data-testid="chat_input_input"] [contenteditable="true"]') ||
+                             document.querySelector('textarea') ||
+                             document.querySelector('[contenteditable="true"]');
+                  if (!el) return '';
+                  return (el.value !== undefined ? el.value : el.innerText || '').trim();
+                }""")
+            except Exception:
+                entered2 = prompt_text
+            if not entered2:
+                slot.reset_ui_thread()
+                raise DoubaoError("无法向豆包输入框写入提示词，已放弃本次发送", transport="ui")
 
         if work and not self._work_tab_active(slot):
             raise DoubaoError("发送前“工作模式”丢失，已拒绝发送")
@@ -2165,10 +2667,52 @@ class DoubaoWorker:
             slot.ui_guard = {"model": task["image_model"],
                              "ratio": "" if ui_ratio == "auto" else ui_ratio}
         page.keyboard.press("Enter")
+        # Verify submission actually fired; if the composer still holds the text
+        # and no /chat/completion request fired, fall back to clicking the send button.
+        page.wait_for_timeout(450)
+        if not slot.responses and not slot.fallback_responses:
+            try:
+                still_has_text = bool(page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid="chat_input_input"] textarea') ||
+                             document.querySelector('[data-testid="chat_input_input"] [contenteditable="true"]') ||
+                             document.querySelector('textarea') ||
+                             document.querySelector('[contenteditable="true"]');
+                  if (!el) return false;
+                  const val = (el.value !== undefined ? el.value : el.innerText || '').trim();
+                  return val.length > 0;
+                }"""))
+            except Exception:
+                still_has_text = False
+            if still_has_text:
+                try:
+                    send_box = page.evaluate("""() => {
+                      const selectors = [
+                        '[data-testid="chat_input_send_button"]',
+                        'button[data-testid*="send"]',
+                        'button[aria-label*="发送"]',
+                        'button[type="submit"]',
+                      ];
+                      for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (!el || el.disabled) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                          return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+                        }
+                      }
+                      return null;
+                    }""")
+                    if send_box:
+                        page.mouse.click(send_box["x"], send_box["y"])
+                        self._log("标签页 %d 回车未直接发送，已补点发送按钮" % (slot.index + 1))
+                except Exception:
+                    pass
         slot.turns += 1
         slot.thread_kind = target_kind
+        slot.thread_key = conv_key
         slot.thread_turns = (slot.thread_turns + 1) if can_reuse else 1
         task["_started"] = time.time()
+        task["_next_poll_at"] = 0.0
 
     def _late_images(self, slot: WorkerPage, task: dict) -> list:
         try:
@@ -2176,11 +2720,14 @@ class DoubaoWorker:
               const seen = new Set(base);
               const out = [];
               document.querySelectorAll('img').forEach(i => {
+                const src = i.src || '';
+                if (!/rc_gen_image/.test(src) || seen.has(src)) return;
                 const w = i.naturalWidth || 0, h = i.naturalHeight || 0;
-                if (!/rc_gen_image/.test(i.src)) return;
-                if (w < 600 || h < 600) return;
-                if (seen.has(i.src)) return;
-                out.push({url: i.src, width: w, height: h});
+                // Keep decoded images >= 400px, or freshly-inserted rc_gen_image
+                // nodes still decoding (naturalWidth===0) as a last-chance fallback.
+                if (w > 0 && h > 0 && (w < 400 || h < 400)) return;
+                seen.add(src);
+                out.push({url: src, width: w || null, height: h || null});
               });
               return out;
             }""", task.get("_baseline") or [])
@@ -2194,19 +2741,42 @@ class DoubaoWorker:
         deadline = task["_started"] + task["timeout"]
         now = time.time()
 
+        cancel_ev = task.get("_cancel")
+        if cancel_ev is not None and cancel_ev.is_set():
+            slot.reset_ui_thread()
+            raise DoubaoError("客户端已取消请求", transport="ui")
+
         if slot.ui_guard_violation:
             reason = slot.ui_guard_violation
             slot.ui_guard_violation = None
             slot.ui_guard = None
-            raise DoubaoError("已拦截并取消本次生图请求：%s（不会用默认模型出图）" % reason)
+            raise DoubaoError("已拦截并取消本次生图请求：%s（不会用默认模型出图）" % reason, transport="ui")
         if slot.ui_guard_seen and not task.get("_guard_logged"):
             task["_guard_logged"] = True
             self._log("标签页 %d 已核验页面请求：chat_ability.model=%s ratio=%s"
                       % (slot.index + 1, slot.ui_guard_seen[0], slot.ui_guard_seen[1] or "auto"))
-        if (slot.ui_guard is not None and now - task["_started"] > 25
-                and not slot.responses):
+        if not slot.responses and slot.fallback_responses and (now - task["_started"]) > 2.5:
+            slot.responses.extend(slot.fallback_responses)
+            slot.fallback_responses.clear()
+            self._log("标签页 %d 提示词精确匹配未命中，已接管本标签页捕获的 /chat/completion 响应" % (slot.index + 1))
+
+        if (now - task["_started"] > 25 and not slot.responses and not slot.fallback_responses):
+            had_guard = slot.ui_guard is not None
             slot.ui_guard = None
-            raise DoubaoError("按下发送后 25 秒内页面未发出生图请求，已放弃本次任务")
+            slot.reset_ui_thread()
+            hint = ""
+            try:
+                diag = page.evaluate("""() => {
+                  const t = (document.body.innerText || '').slice(0, 600);
+                  if (/登录|扫码登录|手机号登录/.test(t) && !document.querySelector('[data-testid="chat_input_input"]')) return '页面可能需要重新登录';
+                  return '';
+                }""")
+                if diag:
+                    hint = "（%s）" % diag
+            except Exception:
+                pass
+            label = "生图" if had_guard else ("工作模式" if task.get("work") else "对话")
+            raise DoubaoError("按下发送后 25 秒内页面未发出%s请求%s，已放弃本次任务" % (label, hint), transport="ui")
 
         if now > deadline:
             if not task["_grace_used"]:
@@ -2226,17 +2796,23 @@ class DoubaoWorker:
                     "TIMEOUT_MAY_HAVE_IMAGE: 在 %.0fs (+%.0fs 宽限期) 内未收到完成结果。"
                     "豆包后台可能仍在出图并消耗积分，请先检查对话记录再决定是否重试。"
                     % (task["timeout"], GRACE_SECONDS))
+                task["error_transport"] = "ui"
                 return True
 
+        # Non-blocking throttle: return to _loop() immediately instead of calling
+        # page.wait_for_timeout(1200) so concurrent fetch/SSE tabs never stall.
+        if now < task.get("_next_poll_at", 0.0):
+            return False
+
         if not slot.responses:
-            page.wait_for_timeout(400)
+            task["_next_poll_at"] = now + 0.4
             return False
 
         state = page.evaluate("""(base) => {
           const seen = new Set(base);
           const fresh = Array.from(document.querySelectorAll('img')).filter(i => {
             if (!/rc_gen_image/.test(i.src)) return false;
-            if ((i.naturalWidth||0) < 600 || (i.naturalHeight||0) < 600) return false;
+            if ((i.naturalWidth||0) < 400 || (i.naturalHeight||0) < 400) return false;
             return !seen.has(i.src);
           });
           const body = document.body.innerText || '';
@@ -2246,47 +2822,55 @@ class DoubaoWorker:
         }""", task["_baseline"])
 
         if state["fresh"] >= 1:
+            if not task.get("_fresh_since"):
+                task["_fresh_since"] = now
             task["_quiet"] += 1
             if task["_quiet"] < 2:
-                page.wait_for_timeout(1200)
+                task["_next_poll_at"] = now + 1.2
                 return False
         elif state["busy"]:
             task["_quiet"] = 0
             task["_last_tail"] = state["tail"]
-            page.wait_for_timeout(1200)
+            task["_next_poll_at"] = now + 1.2
             return False
         elif state["tail"] == task["_last_tail"]:
             task["_quiet"] += 1
             min_wait = 35 if (task.get("work") or task.get("image_model")) else 6
             if task["_quiet"] < 3 or (now - task["_started"]) < min_wait:
-                page.wait_for_timeout(1200)
+                task["_next_poll_at"] = now + 1.2
                 return False
         else:
             task["_quiet"] = 0
             task["_last_tail"] = state["tail"]
-            page.wait_for_timeout(1200)
+            task["_next_poll_at"] = now + 1.2
             return False
 
+        resp = slot.responses[-1]
+        resp_finished = id(resp.request) in slot.finished_req_ids
+        if not resp_finished:
+            if not task.get("_wait_eof_since"):
+                task["_wait_eof_since"] = now
+            wait_eof = now - task["_wait_eof_since"]
+            # Avoid blocking the single Playwright thread inside resp.text() while
+            # the SSE response is still open. Give it a short non-blocking grace window.
+            if wait_eof < 4.5:
+                task["_next_poll_at"] = now + 0.6
+                return False
+
         text = ""
-        try:
-            text = slot.responses[-1].text()
-        except Exception as exc:
-            self._log("读取响应流失败: %s" % exc)
+        rendered = self._late_images(slot, task)
+        if resp_finished or not rendered:
+            try:
+                text = resp.text()
+            except Exception as exc:
+                self._log("读取响应流失败: %s" % exc)
+        else:
+            self._log("标签页 %d 图片已渲染完成但响应流尚未关闭，直接使用页面结果避免阻塞其它标签页" % (slot.index + 1))
 
-        rendered = page.evaluate("""(base) => {
-          const seen = new Set(base);
-          const out = [];
-          document.querySelectorAll('img').forEach(i => {
-            const w = i.naturalWidth || 0, h = i.naturalHeight || 0;
-            if (!/rc_gen_image/.test(i.src)) return;
-            if (w < 600 || h < 600) return;
-            if (seen.has(i.src)) return;
-            out.push({url: i.src, width: w, height: h});
-          });
-          return out;
-        }""", task["_baseline"])
-
-        task["result"] = self._build_ui_result(task, text, rendered)
+        res = self._build_ui_result(task, text, rendered)
+        if (task.get("work") or task.get("image_model")) and not res.get("images"):
+            slot.reset_ui_thread()
+        task["result"] = res
         return True
 
     def _build_ui_result(self, task: dict, text: str, rendered: list) -> dict:
@@ -2305,11 +2889,12 @@ class DoubaoWorker:
 
         reply = extract_text(events)
         if task.get("work") and not images:
-            if any(w in reply for w in ("免费额度", "订阅", "额度已用完")):
+            if any(w in reply for w in ("免费额度已用完", "今日图片生成免费额度", "额度已用完", "开通订阅畅享")):
                 raise DoubaoError(
                     "请求意外回落到了对话模式并触发每日免费额度上限（未消耗积分）: %s"
                     % reply[:160])
 
         return {"events": events, "images": images,
                 "text": reply, "raw_length": len(text),
-                "transport": "ui"}
+                "transport": "ui",
+                "reused_conversation": bool(task.get("_reused_ui"))}

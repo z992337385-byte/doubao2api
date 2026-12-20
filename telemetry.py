@@ -18,6 +18,9 @@ MAX_RECENT_REQUESTS = 150
 MAX_DAILY_DAYS = 60
 # Ascending cooldown ladder cap: even 8x of a long base never exceeds 1 hour.
 COOLDOWN_MAX_SECONDS = 3600.0
+# Concurrent tabs hitting risk control within this window count as one wave,
+# not multiple consecutive escalations.
+COOLDOWN_DEBOUNCE_SECONDS = 15.0
 
 
 def _today_str(ts: float | None = None) -> str:
@@ -30,10 +33,17 @@ def _time_str(ts: float | None = None) -> str:
 
 def _atomic_write_json(path: str, data: Any) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        app_config._atomic_replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 class LogHub:
@@ -43,6 +53,7 @@ class LogHub:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._seq = 0
+        self._closed = False
         self._entries: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_MEM_LOGS)
         app_config.ensure_dirs()
         self._file_path = os.path.join(app_config.LOG_DIR, "doubao2api.log")
@@ -106,9 +117,11 @@ class LogHub:
         with self._lock:
             items = list(self._entries)
             latest = self._seq
+        reset = since_seq > latest
+        effective_since = 0 if reset else since_seq
         out = []
         for e in items:
-            if e["seq"] <= since_seq:
+            if e["seq"] <= effective_since:
                 continue
             if lvl and lvl != "ALL" and e["level"] != lvl:
                 continue
@@ -119,12 +132,38 @@ class LogHub:
             out.append(e)
         if limit > 0 and len(out) > limit:
             out = out[-limit:]
-        return {"entries": out, "latest_seq": latest}
+        return {"entries": out, "latest_seq": latest, "reset": reset}
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def latest_seq(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def reopen(self) -> None:
+        with self._cond:
+            self._closed = False
 
     def wait_for_new(self, since_seq: int, timeout: float = 15.0) -> list[dict[str, Any]]:
         with self._cond:
+            if self._closed:
+                return []
+            if since_seq > self._seq:
+                return list(self._entries)
             if self._seq <= since_seq:
                 self._cond.wait(timeout=timeout)
+            if self._closed:
+                return []
+            if since_seq > self._seq:
+                return list(self._entries)
             return [e for e in self._entries if e["seq"] > since_seq]
 
     def clear(self) -> None:
@@ -144,12 +183,18 @@ class RequestTracker:
         self._cooldown_code: int | str | None = None
         self._cooldown_hits: int = 0
         self._consecutive_risk_hits: int = 0
+        self._last_cooldown_trigger_at: float = 0.0
+        self._free_quota_exhausted_date: str = ""
+        self._free_quota_reason: str = ""
+        self._free_quota_marked_at: int | None = None
         app_config.ensure_dirs()
         base_dir = data_dir or app_config.DATA_DIR
         self._recent_path = os.path.join(base_dir, "recent_requests.json")
         self._cooldown_path = os.path.join(base_dir, "cooldown_state.json")
+        self._quota_path = os.path.join(base_dir, "quota_state.json")
         self._load_recent()
         self._load_cooldown()
+        self._load_quota()
 
     def _load_recent(self) -> None:
         if not os.path.isfile(self._recent_path):
@@ -230,18 +275,35 @@ class RequestTracker:
         return min(float(COOLDOWN_MAX_SECONDS), float(base) * factor)
 
     def trigger_cooldown(self, seconds: float, reason: str,
-                         code: int | str | None = None) -> float:
-        """Open (or extend) the cooldown gate. Returns the effective seconds."""
+                         code: int | str | None = None,
+                         escalate: bool = True) -> float:
+        """Open (or extend) the cooldown gate. Returns the effective seconds.
+
+        Multiple concurrent tabs tripping risk control within
+        COOLDOWN_DEBOUNCE_SECONDS count as a single wave so the ladder does not
+        immediately jump from 1x to 8x on one parallel batch.
+        """
         if seconds <= 0:
             return 0.0
         now = time.time()
         with self._lock:
-            self._consecutive_risk_hits += 1
-            effective = self._escalate(seconds, self._consecutive_risk_hits)
+            within_wave = (
+                self._last_cooldown_trigger_at > 0.0
+                and (now - self._last_cooldown_trigger_at) < COOLDOWN_DEBOUNCE_SECONDS
+            )
+            if not within_wave:
+                if escalate:
+                    self._consecutive_risk_hits += 1
+                self._cooldown_hits += 1
+                self._last_cooldown_trigger_at = now
+            if escalate:
+                hits = max(1, self._consecutive_risk_hits)
+                effective = self._escalate(seconds, hits)
+            else:
+                effective = min(float(COOLDOWN_MAX_SECONDS), float(seconds))
             self._cooldown_until = max(self._cooldown_until, now + effective)
             self._cooldown_reason = reason
             self._cooldown_code = code
-            self._cooldown_hits += 1
             self._save_cooldown_locked()
             return float(effective)
 
@@ -251,7 +313,71 @@ class RequestTracker:
             self._cooldown_reason = ""
             self._cooldown_code = None
             self._consecutive_risk_hits = 0
+            self._last_cooldown_trigger_at = 0.0
             self._save_cooldown_locked()
+
+    # -- daily free image quota tracking -----------------------------------
+
+    def _load_quota(self) -> None:
+        if not os.path.isfile(self._quota_path):
+            return
+        try:
+            with open(self._quota_path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        date_str = str(raw.get("exhausted_date") or "").strip()
+        if date_str == _today_str():
+            with self._lock:
+                self._free_quota_exhausted_date = date_str
+                self._free_quota_reason = str(raw.get("reason") or "")
+                self._free_quota_marked_at = raw.get("marked_at")
+        elif date_str:
+            # Stale date from an earlier day: clean up persisted file.
+            with self._lock:
+                self._save_quota_locked()
+
+    def _save_quota_locked(self) -> None:
+        payload = {
+            "exhausted_date": self._free_quota_exhausted_date,
+            "reason": self._free_quota_reason,
+            "marked_at": self._free_quota_marked_at,
+        }
+        try:
+            _atomic_write_json(self._quota_path, payload)
+        except OSError:
+            pass
+
+    def mark_free_quota_exhausted(self, reason: str = "") -> dict[str, Any]:
+        today = _today_str()
+        now = int(time.time())
+        with self._lock:
+            self._free_quota_exhausted_date = today
+            self._free_quota_reason = (reason or "豆包账号今日免费生图额度已用完")[:260]
+            self._free_quota_marked_at = now
+            self._save_quota_locked()
+        return self.free_quota_status()
+
+    def clear_free_quota_exhausted(self) -> dict[str, Any]:
+        with self._lock:
+            self._free_quota_exhausted_date = ""
+            self._free_quota_reason = ""
+            self._free_quota_marked_at = None
+            self._save_quota_locked()
+        return self.free_quota_status()
+
+    def free_quota_status(self) -> dict[str, Any]:
+        today = _today_str()
+        with self._lock:
+            exhausted = bool(self._free_quota_exhausted_date == today)
+            return {
+                "exhausted": exhausted,
+                "date": today if exhausted else "",
+                "reason": self._free_quota_reason if exhausted else "",
+                "marked_at": self._free_quota_marked_at if exhausted else None,
+            }
 
     def cooldown_status(self) -> dict[str, Any]:
         now = time.time()
@@ -272,7 +398,8 @@ class RequestTracker:
 
     def start(self, *, req_id: str, kind: str, model: str, backend: str,
               ratio: str = "auto", prompt: str = "") -> None:
-        preview = " ".join((prompt or "").split())[:90]
+        raw_prompt = (prompt or "").strip()
+        preview = " ".join(raw_prompt.split())[:90]
         now = time.time()
         with self._lock:
             self._active[req_id] = {
@@ -282,13 +409,16 @@ class RequestTracker:
                 "backend": backend,
                 "ratio": ratio,
                 "prompt_preview": preview,
+                "prompt_full": raw_prompt[:2000],
                 "started_at": now,
                 "started_time": _time_str(now),
             }
 
     def finish(self, req_id: str, *, status: str, http_status: int,
                transport: str = "", images_count: int = 0,
-               credits_est: float = 0.0, error: str = "") -> dict[str, Any]:
+               credits_est: float = 0.0, error: str = "",
+               kind: str | None = None, model: str | None = None,
+               backend: str | None = None) -> dict[str, Any]:
         now = time.time()
         with self._lock:
             base = self._active.pop(req_id, None) or {
@@ -298,24 +428,28 @@ class RequestTracker:
                 "backend": "",
                 "ratio": "auto",
                 "prompt_preview": "",
+                "prompt_full": "",
                 "started_at": now,
                 "started_time": _time_str(now),
             }
             dur = max(0.0, round(now - base["started_at"], 2))
+            err_raw = (error or "").strip()
             rec = {
                 "id": req_id,
-                "kind": base["kind"],
-                "model": base["model"],
-                "backend": base["backend"],
+                "kind": kind if kind is not None else base["kind"],
+                "model": model if model is not None else base["model"],
+                "backend": backend if backend is not None else base["backend"],
                 "ratio": base["ratio"],
                 "prompt_preview": base["prompt_preview"],
-                "status": status,               # ok | error | rate_limited
+                "prompt_full": base.get("prompt_full") or base["prompt_preview"],
+                "status": status,               # ok | error | rate_limited | cancelled
                 "http_status": http_status,
                 "transport": transport or "-",
                 "duration_s": dur,
                 "images_count": images_count,
                 "credits_est": round(credits_est, 2),
-                "error": (error or "")[:240],
+                "error": err_raw[:240],
+                "error_full": err_raw[:1000],
                 "started_time": base["started_time"],
                 "finished_at": int(now),
                 "finished_time": _time_str(now),
@@ -341,6 +475,7 @@ class RequestTracker:
         recent.reverse()
         return {
             "cooldown": self.cooldown_status(),
+            "free_quota": self.free_quota_status(),
             "active": active,
             "recent": recent,
         }

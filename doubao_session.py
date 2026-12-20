@@ -18,6 +18,7 @@ import ctypes.wintypes as wt
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -26,6 +27,9 @@ import time
 from urllib.parse import unquote
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+# Chromium timestamps count microseconds since 1601-01-01 UTC.
+_CHROME_EPOCH_OFFSET_US = 11644473600 * 1_000_000
 
 USER_DATA = os.path.expandvars(r"%LOCALAPPDATA%\Doubao\User Data")
 DEFAULT_PROFILE = "Default"
@@ -92,6 +96,8 @@ def _local_state_key() -> bytes:
 
 
 def _decrypt_cookie(key: bytes, host: str, enc: bytes) -> str:
+    if not enc or len(enc) <= 15:
+        raise ValueError("encrypted cookie too short")
     raw = AESGCM(key).decrypt(enc[3:15], enc[15:], None)
     # Chromium >= 130 prefixes the plaintext with SHA256(host_key)
     if len(raw) > 32 and raw[:32] == hashlib.sha256(host.encode()).digest():
@@ -99,39 +105,51 @@ def _decrypt_cookie(key: bytes, host: str, enc: bytes) -> str:
     return raw.decode("utf-8")
 
 
-def _snapshot_cookies_file(profile: str = DEFAULT_PROFILE) -> tuple[str, str | None]:
-    """Return (readable copy of the profile's cookie DB, shadow id we created)."""
+def _copy_sqlite_bundle(base_src: str, dest_dir: str) -> str:
+    """Copy main SQLite file plus optional -wal and -shm sidecars via shared Win32 reads."""
+    db_dest = os.path.join(dest_dir, "Cookies")
+    with open(db_dest, "wb") as f:
+        f.write(_read_file_shared(base_src))
+    for suffix in ("-wal", "-shm"):
+        try:
+            sidecar = _read_file_shared(base_src + suffix)
+        except OSError:
+            continue
+        with open(db_dest + suffix, "wb") as f:
+            f.write(sidecar)
+    return db_dest
+
+
+def _snapshot_cookies_file(profile: str = DEFAULT_PROFILE) -> tuple[str, str, str | None]:
+    """Return (temp_dir, readable copy of the profile's cookie DB, shadow id we created)."""
     absolute = os.path.join(USER_DATA, profile, "Network", "Cookies")
     if not os.path.isfile(absolute):
         raise FileNotFoundError(absolute)
     drive = os.path.splitdrive(absolute)[0] or "C:"
     # Shadow device paths carry no drive letter: \Users\...\Cookies
     rel = absolute.split(":", 1)[1]
+    temp_dir = tempfile.mkdtemp(prefix="doubao_cookies_")
 
     # Fast path: the file is not locked (client closed).
     try:
-        data = _read_file_shared(absolute)
-        out = os.path.join(tempfile.gettempdir(), "doubao_cookies_direct.db")
-        with open(out, "wb") as f:
-            f.write(data)
-        return out, None
+        db_out = _copy_sqlite_bundle(absolute, temp_dir)
+        return temp_dir, db_out, None
     except OSError:
         pass
 
     # Locked: snapshot the volume.
     shadow, shadow_id = _create_shadow_copy(drive + "\\")
     if not shadow:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         raise RuntimeError(
             "Cookie 数据库被豆包客户端锁住，且无法创建卷影副本。"
             "请用管理员权限运行，或先退出豆包客户端再试。")
     try:
         shadow_path = "%s\\%s" % (shadow, rel.lstrip("\\").replace("/", "\\"))
-        data = _read_file_shared(shadow_path)
-        out = os.path.join(tempfile.gettempdir(), "doubao_cookies_vss.db")
-        with open(out, "wb") as f:
-            f.write(data)
-        return out, shadow_id
+        db_out = _copy_sqlite_bundle(shadow_path, temp_dir)
+        return temp_dir, db_out, shadow_id
     except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         _delete_shadow_copy(shadow_id)
         raise
 
@@ -177,24 +195,29 @@ def _delete_shadow_copy(shadow_id: str | None) -> None:
 def extract_session(profile: str = DEFAULT_PROFILE, prune_shadows: bool = True) -> dict:
     """Return {'cookies': {...}, 'host_cookies': [...], 'cookie_header': str}."""
     key = _local_state_key()
-    db, shadow_id = _snapshot_cookies_file(profile)
+    temp_dir, db, shadow_id = _snapshot_cookies_file(profile)
     try:
         con = sqlite3.connect(db)
-        rows = con.execute(
-            "select host_key,name,encrypted_value,value,path,is_secure,is_httponly "
-            "from cookies").fetchall()
-        con.close()
-    finally:
         try:
-            os.remove(db)
-        except OSError:
-            pass
+            rows = con.execute(
+                "select host_key,name,encrypted_value,value,path,is_secure,is_httponly,"
+                "expires_utc,creation_utc from cookies order by creation_utc asc"
+            ).fetchall()
+        finally:
+            con.close()
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         if prune_shadows:
             _delete_shadow_copy(shadow_id)
 
+    now_chrome_us = int(time.time() * 1_000_000) + _CHROME_EPOCH_OFFSET_US
     records = []
-    for host, name, enc, plain, path, secure, httponly in rows:
+    decrypt_failed = 0
+    failed_prefixes: set[str] = set()
+    for host, name, enc, plain, path, secure, httponly, expires_utc, _created in rows:
         if not host.endswith("doubao.com"):
+            continue
+        if expires_utc and int(expires_utc) > 0 and int(expires_utc) < now_chrome_us:
             continue
         if plain:
             value = plain
@@ -202,11 +225,22 @@ def extract_session(profile: str = DEFAULT_PROFILE, prune_shadows: bool = True) 
             try:
                 value = _decrypt_cookie(key, host, enc)
             except Exception:
+                decrypt_failed += 1
+                if isinstance(enc, (bytes, bytearray)) and len(enc) >= 3:
+                    failed_prefixes.add(bytes(enc[:3]).decode("ascii", errors="replace"))
                 continue
         # later duplicates win in _finish, mirroring browser cookie ordering
         records.append({"host": host, "name": name, "value": value,
                         "path": path or "/", "secure": bool(secure),
                         "httpOnly": bool(httponly)})
+
+    if not records and decrypt_failed > 0:
+        prefixes = ", ".join(sorted(failed_prefixes)) or "unknown"
+        raise RuntimeError(
+            "找到 %d 条 doubao.com Cookie 但全部解密失败（加密前缀: %s）。"
+            "豆包桌面客户端可能已启用新版 App-Bound 加密，请改用控制台“手动粘贴 Cookie / JSON”导入。"
+            % (decrypt_failed, prefixes)
+        )
 
     return _finish(records, source="desktop-client")
 
@@ -239,6 +273,12 @@ def parse_import(text: str) -> dict:
             data = data["host_cookies"]
         elif isinstance(data, dict) and isinstance(data.get("cookies"), list):
             data = data["cookies"]
+        elif isinstance(data, dict) and isinstance(data.get("cookies"), dict):
+            data = [{"host": ".doubao.com", "name": str(k), "value": str(v)}
+                    for k, v in data["cookies"].items() if k]
+        elif isinstance(data, dict) and any(k in data for k in ("sessionid", "sessionid_ss", "sid_tt")):
+            data = [{"host": ".doubao.com", "name": str(k), "value": str(v)}
+                    for k, v in data.items() if k and isinstance(v, (str, int, float))]
         if not isinstance(data, list):
             raise ValueError("JSON 里没有找到 Cookie 列表")
         for item in data:
@@ -253,8 +293,15 @@ def parse_import(text: str) -> dict:
                             "secure": bool(item.get("secure", True)),
                             "httpOnly": bool(item.get("httpOnly", False))})
     else:
-        if raw.lower().startswith("cookie:"):
+        # Handle multi-line copied request headers (e.g. from DevTools) cleanly.
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        cookie_line = next((ln for ln in lines if ln.lower().startswith("cookie:")), None)
+        if cookie_line is not None:
+            raw = cookie_line[7:]
+        elif raw.lower().startswith("cookie:"):
             raw = raw[7:]
+        else:
+            raw = "; ".join(lines)
         for part in raw.split(";"):
             name, sep, value = part.strip().partition("=")
             if sep and name:

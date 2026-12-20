@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Doubao2API</title>
   <link rel="icon" type="image/x-icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261219b" />
 </head>
 <body>
   <div class="app-shell">
@@ -28,11 +28,10 @@
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
             </svg>
           </button>
-          <button class="icon-btn" id="btn-copy-console" title="复制本地控制台地址">
+          <button class="icon-btn" id="btn-copy-console" title="复制本地控制台地址" aria-label="复制本地控制台地址">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
-              <polyline points="15 3 21 3 21 9"></polyline>
-              <line x1="10" y1="14" x2="21" y2="3"></line>
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
             </svg>
           </button>
         </div>
@@ -179,6 +178,7 @@
           <div class="info-strip" id="acc-info-strip">
             <span>运行通道</span>
             <span class="amber-pill" id="acc-channel-pill">正在读取浏览器状态…</span>
+            <span class="badge badge-warn" id="acc-bypass-pill" style="display:none;"></span>
           </div>
 
           <div class="card">
@@ -186,9 +186,11 @@
               <span id="acc-count-title">账户状态</span>
               <span class="muted" id="acc-session-file"></span>
             </div>
-            <table class="table">
-              <tbody id="acc-table-body"></tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table">
+                <tbody id="acc-table-body"></tbody>
+              </table>
+            </div>
           </div>
 
           <div class="card">
@@ -196,18 +198,20 @@
               <span>内置浏览器并发标签页（每个标签页独立隔离对话，并发数 = 标签页数）</span>
               <span class="muted" id="acc-tabs-summary"></span>
             </div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>标签页</th>
-                  <th>设备指纹身份 (device_id / fp)</th>
-                  <th>已处理轮次</th>
-                  <th>当前状态</th>
-                  <th style="text-align:right;">当前任务</th>
-                </tr>
-              </thead>
-              <tbody id="acc-slots-body"></tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>标签页</th>
+                    <th>设备指纹身份 (device_id / fp)</th>
+                    <th>已处理轮次</th>
+                    <th>当前状态</th>
+                    <th style="text-align:right;">当前任务</th>
+                  </tr>
+                </thead>
+                <tbody id="acc-slots-body"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -224,21 +228,27 @@
           </div>
         </header>
         <div class="page-body">
-          <div class="kpi-grid">
-            <div class="kpi-card">
+          <div class="kpi-grid kpi-grid-3">
+            <div class="kpi-card kpi-card-flex">
               <div class="kpi-label">OpenAI Base URL（填在客户端的 API 地址）</div>
-              <div class="mono" style="font-size:14.5px;font-weight:700;word-break:break-all;" id="acc-v1-url">http://127.0.0.1:2077/v1</div>
-              <div class="kpi-foot"><button class="btn btn-sm" style="margin-top:6px;" id="btn-copy-v1">复制 /v1 地址</button></div>
+              <div class="mono url-code" id="acc-v1-url">http://127.0.0.1:2077/v1</div>
+              <div class="kpi-foot">兼容 Cherry Studio / NextChat / SillyTavern</div>
+              <div class="kpi-foot kpi-actions-row"><button class="btn btn-sm" id="btn-copy-v1">复制 /v1 地址</button></div>
             </div>
-            <div class="kpi-card">
+            <div class="kpi-card kpi-card-flex">
               <div class="kpi-label">生图接口 Endpoint</div>
-              <div class="mono" style="font-size:13.5px;font-weight:600;word-break:break-all;" id="acc-img-url">/v1/images/generations</div>
-              <div class="kpi-foot">支持 Seedream 5.5~4.0 及 work 积分模式</div>
+              <div class="mono url-code" id="acc-img-url">/v1/images/generations</div>
+              <div class="kpi-foot">Seedream 5.5~4.0 及 work 积分模式</div>
+              <div class="kpi-foot kpi-actions-row"><button class="btn btn-sm" id="btn-copy-img-url">复制生图地址</button></div>
             </div>
-            <div class="kpi-card">
+            <div class="kpi-card kpi-card-flex">
               <div class="kpi-label">API Key 鉴权状态</div>
               <div style="font-size:15px;font-weight:700;" id="acc-key-status">未启用鉴权</div>
               <div class="kpi-foot" id="acc-key-hint">客户端随便填任意字符（如 sk-doubao）即可</div>
+              <div class="kpi-foot kpi-actions-row" id="acc-key-reveal-row" style="display:none;">
+                <button class="btn btn-sm" id="btn-toggle-key-mask">显示完整密钥</button>
+                <button class="btn btn-sm" id="btn-copy-key">复制密钥</button>
+              </div>
             </div>
           </div>
 
@@ -279,18 +289,20 @@
             </select>
           </div>
           <div class="card">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>模型 ID 与别名</th>
-                  <th>豆包实际后端</th>
-                  <th>额度类型</th>
-                  <th>累计调用 / 平均耗时</th>
-                  <th style="text-align:right;">默认 / 启用</th>
-                </tr>
-              </thead>
-              <tbody id="models-tbody"></tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table table-models">
+                <thead>
+                  <tr>
+                    <th>模型 ID 与别名</th>
+                    <th>豆包实际后端</th>
+                    <th>额度类型</th>
+                    <th>累计调用 / 平均耗时</th>
+                    <th style="text-align:right;">默认 / 启用</th>
+                  </tr>
+                </thead>
+                <tbody id="models-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -309,6 +321,7 @@
         </header>
         <div class="page-body">
           <div id="cooldown-card-wrap"></div>
+          <div id="quota-card-wrap"></div>
 
           <div class="kpi-grid">
             <div class="kpi-card">
@@ -333,37 +346,41 @@
               <span>正在执行的请求</span>
               <span class="muted" id="active-req-count">0 条</span>
             </div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>请求 ID</th>
-                  <th>类型 / 模型</th>
-                  <th>比例</th>
-                  <th>提示词摘要</th>
-                  <th style="text-align:right;">已用耗时</th>
-                </tr>
-              </thead>
-              <tbody id="active-req-tbody"></tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>请求 ID</th>
+                    <th>类型 / 模型</th>
+                    <th>比例</th>
+                    <th>提示词摘要</th>
+                    <th style="text-align:right;">已用耗时</th>
+                  </tr>
+                </thead>
+                <tbody id="active-req-tbody"></tbody>
+              </table>
+            </div>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <span>最近请求记录（自动保存最近 150 条）</span>
+              <span>最近请求记录（自动保存最近 150 条，点击行查看完整提示词与报错详情）</span>
             </div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>时间 / ID</th>
-                  <th>模型与比例</th>
-                  <th>发送通道</th>
-                  <th>状态</th>
-                  <th>耗时 / 结果</th>
-                  <th>提示词或错误信息</th>
-                </tr>
-              </thead>
-              <tbody id="recent-req-tbody"></tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table table-recent">
+                <thead>
+                  <tr>
+                    <th>时间 / ID</th>
+                    <th>模型与比例</th>
+                    <th>通道</th>
+                    <th>状态</th>
+                    <th>耗时 / 结果</th>
+                    <th>提示词与状态摘要</th>
+                  </tr>
+                </thead>
+                <tbody id="recent-req-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -381,7 +398,7 @@
           </div>
         </header>
         <div class="page-body">
-          <div class="kpi-grid">
+          <div class="kpi-grid kpi-grid-4">
             <div class="kpi-card">
               <div class="kpi-label">今日请求（成功 / 总计）</div>
               <div class="kpi-value" id="u-today-req">0 / 0</div>
@@ -421,19 +438,21 @@
 
           <div class="card">
             <div class="card-header"><span>按模型统计明细</span></div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>模型</th>
-                  <th>总请求</th>
-                  <th>成功 / 失败</th>
-                  <th>生成图片</th>
-                  <th>预估积分</th>
-                  <th style="text-align:right;">平均耗时</th>
-                </tr>
-              </thead>
-              <tbody id="usage-models-tbody"></tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th>总请求</th>
+                    <th>成功 / 失败</th>
+                    <th>生成图片</th>
+                    <th>预估积分</th>
+                    <th style="text-align:right;">平均耗时</th>
+                  </tr>
+                </thead>
+                <tbody id="usage-models-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -462,7 +481,7 @@
                 <span class="field-hint">仅本机用填 127.0.0.1；开放给局域网填 0.0.0.0（修改后需重启软件）</span>
               </div>
               <div class="field">
-                <label for="cfg-port">监听端口 (Port)</label>
+                <label for="cfg-port">监听端口 (Port) <span class="badge badge-warn" id="cfg-port-runtime-note" style="display:none;margin-left:6px;font-weight:500;"></span></label>
                 <input class="input mono" type="number" id="cfg-port" min="1" max="65535" />
                 <span class="field-hint">默认 2077（修改后需重启软件）</span>
               </div>
@@ -473,6 +492,14 @@
                   <button class="btn btn-sm" type="button" id="btn-gen-key" style="height:34px;">随机生成</button>
                 </div>
                 <span class="field-hint">设置后，调用 /v1/* 必须带 Authorization: Bearer 密钥</span>
+              </div>
+              <div class="field">
+                <label for="cfg-admin-pwd">局域网管理密码 (Admin Password) <span class="badge badge-ok" id="cfg-admin-pwd-badge" style="display:none;margin-left:6px;font-weight:500;">已设置</span></label>
+                <div style="display:flex;gap:6px;">
+                  <input class="input mono" style="flex:1;" type="password" id="cfg-admin-pwd" placeholder="留空则管理界面仅限本机访问" autocomplete="new-password" />
+                  <button class="btn btn-sm" type="button" id="btn-clear-admin-pwd" style="height:34px;display:none;">清除密码</button>
+                </div>
+                <span class="field-hint">监听 0.0.0.0 时保护 /api/admin/* 控制台接口；本机 127.0.0.1 访问免密（已设置时留空表示保持不变）</span>
               </div>
             </div>
           </div>
@@ -488,43 +515,64 @@
               <div class="field">
                 <label for="cfg-transport">请求发送通道</label>
                 <select class="select" id="cfg-transport">
-                  <option value="auto">自动推荐 (auto)：页面内直连切换模型比例 + 失败自动兜底</option>
-                  <option value="fetch">仅页面内直连 (fetch)：速度快、严格指定模型和比例</option>
-                  <option value="ui">仅模拟网页输入 (ui)：全程打字发送</option>
+                  <option value="auto">自动推荐 (auto)：页内直连 + 失败兜底</option>
+                  <option value="fetch">仅页面内直连 (fetch)：速度快、严格锁定参数</option>
+                  <option value="ui">仅模拟网页输入 (ui)：全程页面操作发送</option>
                 </select>
                 <span class="field-hint">保存后立即生效，无需重启</span>
               </div>
               <div class="field">
-                <label>无头静默运行（隐藏浏览器窗口）</label>
-                <div style="display:flex;align-items:center;gap:10px;height:34px;">
-                  <label class="switch"><input type="checkbox" id="cfg-headless" /><span class="slider"></span></label>
+                <label for="cfg-headless">无头静默运行（隐藏浏览器窗口）</label>
+                <div class="switch-row">
+                  <label class="switch"><input type="checkbox" id="cfg-headless" aria-label="无头静默运行" /><span class="slider"></span></label>
                   <span class="field-hint">关闭后重启浏览器即可看到真实豆包网页窗口，方便排错</span>
                 </div>
               </div>
               <div class="field">
-                <label>浏览器崩溃自动重启恢复</label>
-                <div style="display:flex;align-items:center;gap:10px;height:34px;">
-                  <label class="switch"><input type="checkbox" id="cfg-autorestart" /><span class="slider"></span></label>
-                  <span class="field-hint">浏览器意外退出时自动拉起，不再一直卡在 503</span>
+                <label for="cfg-autorestart">浏览器崩溃自动重启恢复</label>
+                <div class="switch-row">
+                  <label class="switch"><input type="checkbox" id="cfg-autorestart" aria-label="浏览器崩溃自动重启恢复" /><span class="slider"></span></label>
+                  <span class="field-hint">浏览器或标签页意外关闭时自动重建或重启恢复</span>
                 </div>
               </div>
               <div class="field">
-                <label>跑图复用固定对话（不每次新建对话）</label>
-                <div style="display:flex;align-items:center;gap:10px;height:34px;">
-                  <label class="switch"><input type="checkbox" id="cfg-reuse-conv" /><span class="slider"></span></label>
-                  <span class="field-hint">开启后每个标签页固定在 1 个对话里连续出图（2 个标签页 = 固定 2 个对话），工作模式省去切页耗时且不刷屏历史记录（保存后立即生效）</span>
+                <label for="cfg-reuse-conv">跑图复用固定对话（不每次新建对话）</label>
+                <div class="switch-row">
+                  <label class="switch"><input type="checkbox" id="cfg-reuse-conv" aria-label="跑图复用固定对话" /><span class="slider"></span></label>
+                  <span class="field-hint">开启后按标签页连续出图；若遇不同角色卡/剧情混图或串画风，建议关闭</span>
                 </div>
               </div>
               <div class="field">
                 <label for="cfg-reuse-max-turns">单对话自动轮换轮次（0 = 不自动新开）</label>
                 <input class="input" type="number" id="cfg-reuse-max-turns" min="0" max="200" />
-                <span class="field-hint">同一对话连续画满指定次数后自动新开对话，防止历史太长变慢或串画风（默认 20，立即生效）</span>
+                <span class="field-hint">同一对话连续画满指定次数后自动新开对话，防止历史太长变慢或串画风（默认 20）</span>
+              </div>
+              <div class="field">
+                <label for="cfg-inject-guard">自动注入单图 / 比例防串图守卫</label>
+                <div class="switch-row">
+                  <label class="switch"><input type="checkbox" id="cfg-inject-guard" aria-label="自动注入单图与比例防串图守卫" /><span class="slider"></span></label>
+                  <span class="field-hint">开启时在 n=1 生图提示词附加单图约束（纯英文自动用英文守卫）；关闭则原样透传 Prompt</span>
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfg-retry-transient">上游临时故障自动换会话重试</label>
+                <div class="switch-row">
+                  <label class="switch"><input type="checkbox" id="cfg-retry-transient" aria-label="上游临时故障自动换会话重试" /><span class="slider"></span></label>
+                  <span class="field-hint">遇到“出了点问题，请稍后重试”或复用上下文串戏拒画时，自动开新会话重试 1 次</span>
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfg-keepalive-ws">慢响应空格保活（反代网关兼容）</label>
+                <div class="switch-row">
+                  <label class="switch"><input type="checkbox" id="cfg-keepalive-ws" aria-label="慢响应空格保活" /><span class="slider"></span></label>
+                  <span class="field-hint">仅在前面挂了 Cloudflare/Nginx 且 30s 断连时开启；关闭可保持真实 429/502/504 HTTP 状态码</span>
+                </div>
               </div>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-header"><span>默认模型、超时与风控冷却</span></div>
+            <div class="card-header"><span>默认模型、配额策略与风控冷却</span></div>
             <div class="card-body form-grid">
               <div class="field">
                 <label for="cfg-def-model">默认生图模型</label>
@@ -545,6 +593,7 @@
                   <option value="3:4">3:4 竖图（适合阅读页 / 竖版漫画，画面显大）</option>
                   <option value="2:3">2:3 竖图（长竖版漫画）</option>
                   <option value="9:16">9:16 手机竖屏</option>
+                  <option value="9:21">9:21 超长竖屏</option>
                   <option value="1:1">1:1 方形</option>
                   <option value="4:3">4:3 标准横图</option>
                   <option value="3:2">3:2 摄影横图</option>
@@ -553,6 +602,15 @@
                   <option value="auto">auto（由豆包自动决定）</option>
                 </select>
                 <span class="field-hint">设置后无论发请求那边传什么 size，统一按该比例出图（保存后立即生效，无需重启）</span>
+              </div>
+              <div class="field">
+                <label for="cfg-quota-action">今日免费额度用尽处理策略</label>
+                <select class="select" id="cfg-quota-action">
+                  <option value="fail_fast">快速拦截返回 429（推荐：免白等 12s、不伤风控）</option>
+                  <option value="fallback_work">自动无缝切换为 work 积分模式出图</option>
+                  <option value="try_anyway">不做拦截，每次继续请求上游</option>
+                </select>
+                <span class="field-hint">检测到免费额度用尽后生效，次日 00:00 自动重置（也可在“冷却与请求”手动解除）</span>
               </div>
               <div class="field">
                 <label for="cfg-effort">工作模式默认推理强度</label>
@@ -608,6 +666,7 @@
             <div class="card" style="margin-bottom:0;">
               <div class="card-header"><span>生图参数</span></div>
               <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
+                <div id="pg-ratio-override-banner" style="display:none;"></div>
                 <div class="field">
                   <label for="pg-img-model">生图模型</label>
                   <select class="select" id="pg-img-model">
@@ -632,6 +691,7 @@
                       <option value="3:2">3:2 摄影横图</option>
                       <option value="2:3">2:3 摄影竖图</option>
                       <option value="21:9">21:9 电影超宽屏</option>
+                      <option value="9:21">9:21 超长竖屏</option>
                     </select>
                   </div>
                   <div class="field">
@@ -662,7 +722,10 @@
                   <button class="chip" type="button" data-sample="水墨国风插画，白鹤掠过云雾缭绕的青绿群山，留白意境">国风青绿山水</button>
                   <button class="chip" type="button" data-sample="微距摄影，晶莹露珠停留在盛开的蓝色绣球花瓣上，晨光散景">微距露珠绣球花</button>
                 </div>
-                <button class="btn btn-primary" id="btn-pg-draw" style="height:38px;font-size:14px;">开始生成图片</button>
+                <div style="display:flex;gap:8px;">
+                  <button class="btn btn-primary" id="btn-pg-draw" style="flex:1;height:38px;font-size:14px;">开始生成图片</button>
+                  <button class="btn btn-danger" id="btn-pg-draw-cancel" style="height:38px;display:none;">取消</button>
+                </div>
               </div>
             </div>
 
@@ -684,8 +747,8 @@
             <div class="card">
               <div class="card-header">
                 <div style="display:flex;align-items:center;gap:10px;">
-                  <span>对话模型</span>
-                  <select class="select" id="pg-chat-model" style="height:28px;">
+                  <label for="pg-chat-model" style="margin:0;">对话模型</label>
+                  <select class="select" id="pg-chat-model" aria-label="选择对话模型" style="height:28px;">
                     <option value="doubao">doubao</option>
                     <option value="doubao-pro">doubao-pro</option>
                     <option value="doubao-2.1-pro">doubao-2.1-pro</option>
@@ -694,11 +757,12 @@
                 <button class="btn btn-sm" id="btn-pg-chat-clear">清空对话</button>
               </div>
               <div class="chat-box" id="pg-chat-box">
-                <div class="chat-msg assistant">你好！这里可以直接测试 `/v1/chat/completions` 的实时流式输出。发一句话试试吧。</div>
+                <div class="chat-msg assistant">你好！这里可以直接测试 <code>/v1/chat/completions</code> 的实时流式输出。发一句话试试吧。</div>
               </div>
               <div style="padding:12px;border-top:1px solid var(--border);display:flex;gap:8px;">
                 <input class="input" id="pg-chat-input" style="flex:1;" placeholder="输入消息并按回车发送…" />
                 <button class="btn btn-primary" id="btn-pg-chat-send">发送</button>
+                <button class="btn btn-danger" id="btn-pg-chat-cancel" style="display:none;">停止</button>
               </div>
             </div>
           </div>
@@ -786,6 +850,39 @@
     </div>
   </div>
 
+  <!-- Request Detail Modal -->
+  <div class="modal-backdrop" id="modal-req-detail">
+    <div class="modal" style="max-width:660px;">
+      <div class="modal-header">
+        <span id="req-detail-title">请求详情</span>
+        <button class="ghost-icon-btn" id="btn-req-detail-close" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body" id="req-detail-body" style="display:flex;flex-direction:column;gap:12px;"></div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-req-detail-copy">复制原提示词</button>
+        <button class="btn btn-primary" id="btn-req-detail-ok">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin Auth Modal (for LAN access) -->
+  <div class="modal-backdrop" id="modal-admin-auth">
+    <div class="modal" style="max-width:440px;">
+      <div class="modal-header">
+        <span>局域网管理鉴权</span>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0;font-size:12.5px;line-height:1.55;">
+          当前正在通过非本机地址访问控制台，请输入在“服务配置”中设置的管理密码（未设置管理密码时可输入 API Key）：
+        </p>
+        <input class="input mono" type="password" id="admin-auth-input" style="width:100%;" placeholder="请输入管理密码或 API Key" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-admin-auth-submit">验证并进入</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Image Lightbox -->
   <div class="modal-backdrop" id="modal-lightbox">
     <div style="max-width:92vw;max-height:92vh;display:flex;flex-direction:column;align-items:center;gap:10px;">
@@ -799,6 +896,6 @@
 
   <div class="toast-stack" id="toast-stack"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261219b"></script>
 </body>
 </html>

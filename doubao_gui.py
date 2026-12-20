@@ -1,28 +1,39 @@
-"""doubao2api — Native desktop app with system tray, close-to-background & autostart.
+"""doubao2api — Lightweight native Win32 system-tray launcher (no .NET / no WebView2).
 
 Features:
-  - Custom window, taskbar & system-tray icon (assets/doubao2api.ico)
-  - Clicking window [X] hides to the Windows system tray while keeping the API &
-    Camoufox browser running in the background
-  - System tray menu matching AIStudio2API:
-      显示窗口 | 在浏览器中打开 | 开机自启动 | 退出
-  - Single-instance wakeup: launching again while hidden in tray pops the
-    existing window to the foreground instead of failing on port conflict
+  - Pure ctypes Win32 system tray icon (assets/doubao2api.ico) using ~0 extra RAM
+    compared to pywebview + pythonnet (.NET CLR + 6x msedgewebview2 processes)
+  - Opens the admin console in Chrome (or default browser) as a normal tab;
+    closing that tab leaves the API server & Camoufox running silently in tray
+  - System tray menu:
+      打开控制台 (Chrome) | 重启浏览器内核 | 开机自启动 | 退出 Doubao2API
+  - Single-instance wakeup: launching again opens the console tab instead of
+    failing on port conflict
+  - Automatically restores the tray icon if explorer.exe restarts
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+from ctypes import wintypes
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
 import winreg
+
+# Prevent numpy/OpenBLAS (imported transitively by camoufox/browserforge) from
+# pre-committing ~500 MB of unused multi-thread BLAS buffers on multi-core CPUs.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
@@ -37,8 +48,6 @@ for _stream in (sys.stdout, sys.stderr):
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-# Give our window its own Windows AppUserModelID BEFORE creating any window so
-# the taskbar uses our Doubao2API icon instead of grouping under pythonw.exe.
 APP_UMID = "Doubao2API.Desktop.Console"
 try:
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_UMID)
@@ -66,7 +75,7 @@ def _pythonw_exe() -> str:
 
 def _autostart_command() -> str:
     script = os.path.join(HERE, "doubao_gui.py")
-    return '"%s" -I "%s" --minimized' % (_pythonw_exe(), script)
+    return '"%s" "%s" --minimized' % (_pythonw_exe(), script)
 
 
 def is_autostart_enabled() -> bool:
@@ -95,6 +104,41 @@ def set_autostart(enable: bool) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Browser Launch Helper (Prefer Chrome Tab, Fallback to System Default)
+
+
+def _find_chrome_exe() -> str | None:
+    candidates = [
+        os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return shutil.which("chrome") or shutil.which("chrome.exe")
+
+
+def open_in_browser(url: str) -> None:
+    chrome = _find_chrome_exe()
+    if chrome:
+        try:
+            subprocess.Popen(
+                [chrome, url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        webbrowser.open(url)
+    except Exception as exc:
+        logs.warn("server", "打开浏览器失败: %s" % exc)
+
+
+# --------------------------------------------------------------------------
 # HTTP Readiness & Single-Instance Probe
 
 
@@ -111,7 +155,7 @@ def _wait_http_ready(host: str, port: int, timeout: float = 12.0) -> bool:
 
 
 def _probe_existing_instance(host: str, port: int) -> str:
-    """Return 'free', 'woken' (existing tray window popped up), 'console' (CLI server), or 'legacy'."""
+    """Return 'free', 'woken' (existing tray opened console), 'console' (CLI server), or 'legacy'."""
     connect_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     if doubao_server.check_port_available(host, port):
         return "free"
@@ -123,11 +167,13 @@ def _probe_existing_instance(host: str, port: int) -> str:
     except Exception:
         return "legacy"
 
-    # Ask the running instance to pop its tray window to the foreground.
     try:
-        req = urllib.request.Request(base + "/api/admin/window/show", data=b"{}",
-                                     headers={"Content-Type": "application/json"},
-                                     method="POST")
+        req = urllib.request.Request(
+            base + "/api/admin/window/show",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=1.5) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             if payload.get("shown"):
@@ -138,185 +184,374 @@ def _probe_existing_instance(host: str, port: int) -> str:
 
 
 # --------------------------------------------------------------------------
-# WinForms Tray + Window Integration
+# Pure Win32 System Tray (Zero .NET / Zero WebView2)
 
 
-def _run_webview_with_tray(url: str, start_minimized: bool) -> None:
-    import webview
-    try:
-        import clr
-    except Exception:
-        os.environ["PYTHONNET_RUNTIME"] = "coreclr"
-        import clr
-    clr.AddReference("System.Windows.Forms")
-    clr.AddReference("System.Drawing")
-    import System.Windows.Forms as WinForms
-    from System import Func, Type
-    from System.Drawing import Icon
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
-    state = {
-        "quitting": False,
-        "notified_tray": False,
-        "tray": None,
-    }
+WM_NULL = 0x0000
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_COMMAND = 0x0111
+WM_APP = 0x8000
+WM_TRAYICON = WM_APP + 1
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+WM_CONTEXTMENU = 0x007B
 
-    window = webview.create_window(
-        "Doubao2API",
-        url,
-        width=1180,
-        height=780,
-        min_size=(940, 620),
-        hidden=start_minimized,
-    )
+NIM_ADD = 0x00000000
+NIM_MODIFY = 0x00000001
+NIM_DELETE = 0x00000002
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+NIF_INFO = 0x00000010
+NIIF_INFO = 0x00000001
 
-    def _ui_invoke(fn) -> None:
-        form = getattr(window, "native", None)
-        if form is None:
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x00000010
+LR_DEFAULTSIZE = 0x00000040
+IDI_APPLICATION = 32512
+
+MF_STRING = 0x00000000
+MF_CHECKED = 0x00000008
+MF_UNCHECKED = 0x00000000
+MF_SEPARATOR = 0x00000800
+TPM_RIGHTALIGN = 0x0008
+TPM_BOTTOMALIGN = 0x0020
+TPM_RIGHTBUTTON = 0x0002
+TPM_NONOTIFY = 0x0080
+TPM_RETURNCMD = 0x0100
+
+MB_OK = 0x00000000
+MB_ICONWARNING = 0x00000030
+
+ID_MENU_OPEN = 1001
+ID_MENU_RESTART_WORKER = 1002
+ID_MENU_AUTOSTART = 1003
+ID_MENU_EXIT = 1004
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", wintypes.BYTE * 8),
+    ]
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uTimeoutOrVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", GUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+_kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+_kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+_user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+_user32.RegisterWindowMessageW.restype = wintypes.UINT
+
+_user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+_user32.RegisterClassExW.restype = wintypes.ATOM
+
+_user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+_user32.CreateWindowExW.restype = wintypes.HWND
+
+_user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32.DefWindowProcW.restype = LRESULT
+
+_user32.DestroyWindow.argtypes = [wintypes.HWND]
+_user32.DestroyWindow.restype = wintypes.BOOL
+
+_user32.PostQuitMessage.argtypes = [ctypes.c_int]
+_user32.PostQuitMessage.restype = None
+
+_user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32.PostMessageW.restype = wintypes.BOOL
+
+_user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+_user32.GetMessageW.restype = wintypes.BOOL
+
+_user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+_user32.TranslateMessage.restype = wintypes.BOOL
+
+_user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+_user32.DispatchMessageW.restype = LRESULT
+
+_user32.LoadImageW.argtypes = [
+    wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+_user32.LoadImageW.restype = wintypes.HANDLE
+
+_user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+_user32.LoadIconW.restype = wintypes.HICON
+
+_user32.DestroyIcon.argtypes = [wintypes.HICON]
+_user32.DestroyIcon.restype = wintypes.BOOL
+
+_user32.CreatePopupMenu.argtypes = []
+_user32.CreatePopupMenu.restype = wintypes.HMENU
+
+_user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+_user32.AppendMenuW.restype = wintypes.BOOL
+
+_user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+_user32.SetMenuDefaultItem.restype = wintypes.BOOL
+
+_user32.TrackPopupMenuEx.argtypes = [
+    wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+]
+_user32.TrackPopupMenuEx.restype = wintypes.BOOL
+
+_user32.DestroyMenu.argtypes = [wintypes.HMENU]
+_user32.DestroyMenu.restype = wintypes.BOOL
+
+_user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+_user32.GetCursorPos.restype = wintypes.BOOL
+
+_user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_user32.SetForegroundWindow.restype = wintypes.BOOL
+
+_user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+_user32.MessageBoxW.restype = ctypes.c_int
+
+_shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+_shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+
+class NativeTrayApp:
+    """Minimal native Win32 notification icon with context menu."""
+
+    def __init__(self, url: str, icon_path: str, show_balloon: bool = True) -> None:
+        self.url = url
+        self.icon_path = icon_path
+        self.show_balloon = show_balloon
+        self.hinst = _kernel32.GetModuleHandleW(None)
+        self.hwnd: int | None = None
+        self.hicon: int | None = None
+        self._owns_icon = False
+        self._tray_added = False
+        self._last_open_at = 0.0
+        self._wm_taskbar_created = _user32.RegisterWindowMessageW("TaskbarCreated")
+        self._wndproc = WNDPROC(self._on_message)
+
+    def open_console(self) -> None:
+        now = time.time()
+        if now - self._last_open_at < 1.0:
+            return
+        self._last_open_at = now
+        threading.Thread(target=open_in_browser, args=(self.url,), daemon=True).start()
+
+    def _restart_worker(self) -> None:
+        def _do():
+            try:
+                req = urllib.request.Request(
+                    self.url.rstrip("/") + "/api/admin/worker/restart",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15):
+                    pass
+                self._notify("Doubao2API", "已触发重启内置浏览器（按需 1 页保活）")
+            except Exception as exc:
+                logs.warn("server", "托盘重启浏览器失败: %s" % exc)
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _load_icon(self) -> None:
+        if self.icon_path and os.path.isfile(self.icon_path):
+            h = _user32.LoadImageW(
+                None, self.icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+            )
+            if h:
+                self.hicon = h
+                self._owns_icon = True
+                return
+        self.hicon = _user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+        self._owns_icon = False
+
+    def _make_nid(self, flags: int, tip: str = "", info_title: str = "", info_text: str = "") -> NOTIFYICONDATAW:
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        nid.uCallbackMessage = WM_TRAYICON
+        nid.hIcon = self.hicon
+        if tip:
+            nid.szTip = tip[:127]
+        if info_title:
+            nid.szInfoTitle = info_title[:63]
+        if info_text:
+            nid.szInfo = info_text[:255]
+            nid.dwInfoFlags = NIIF_INFO
+            nid.uTimeoutOrVersion = 2500
+        return nid
+
+    def _add_tray_icon(self, balloon: bool = False) -> None:
+        if not self.hwnd:
+            return
+        flags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        title = ""
+        text = ""
+        if balloon:
+            flags |= NIF_INFO
+            title = "Doubao2API 已在后台运行（轻量模式）"
+            text = "左键点击托盘图标在 Chrome 打开控制台，右键可重启或退出。"
+        nid = self._make_nid(flags, tip="Doubao2API (左键打开控制台)", info_title=title, info_text=text)
+        if _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            self._tray_added = True
+
+    def _notify(self, title: str, text: str) -> None:
+        if not self.hwnd or not self._tray_added:
+            return
+        nid = self._make_nid(NIF_INFO, info_title=title, info_text=text)
+        _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def _remove_tray_icon(self) -> None:
+        if self.hwnd and self._tray_added:
+            nid = self._make_nid(0)
+            _shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            self._tray_added = False
+
+    def _show_context_menu(self) -> None:
+        hmenu = _user32.CreatePopupMenu()
+        if not hmenu:
             return
         try:
-            if form.InvokeRequired:
-                form.Invoke(Func[Type](fn))
-            else:
-                fn()
-        except Exception as exc:
-            logs.warn("server", "UI 线程调用异常: %s" % exc)
+            _user32.AppendMenuW(hmenu, MF_STRING, ID_MENU_OPEN, "打开控制台 (Chrome)")
+            _user32.SetMenuDefaultItem(hmenu, ID_MENU_OPEN, 0)
+            _user32.AppendMenuW(hmenu, MF_STRING, ID_MENU_RESTART_WORKER, "重启浏览器内核")
+            _user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            auto_flags = MF_STRING | (MF_CHECKED if is_autostart_enabled() else MF_UNCHECKED)
+            _user32.AppendMenuW(hmenu, auto_flags, ID_MENU_AUTOSTART, "开机自启动")
+            _user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            _user32.AppendMenuW(hmenu, MF_STRING, ID_MENU_EXIT, "退出 Doubao2API")
 
-    def show_window() -> None:
-        def _do_show():
-            form = window.native
-            form.Show()
-            if form.WindowState == WinForms.FormWindowState.Minimized:
-                form.WindowState = WinForms.FormWindowState.Normal
-            form.BringToFront()
-            form.Activate()
-            try:
-                ctypes.windll.user32.SetForegroundWindow(form.Handle.ToInt32())
-            except Exception:
-                pass
-        _ui_invoke(_do_show)
+            pt = wintypes.POINT()
+            _user32.GetCursorPos(ctypes.byref(pt))
+            _user32.SetForegroundWindow(self.hwnd)
+            cmd = _user32.TrackPopupMenuEx(
+                hmenu,
+                TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                self.hwnd,
+                None,
+            )
+            _user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
+            if cmd == ID_MENU_OPEN:
+                self.open_console()
+            elif cmd == ID_MENU_RESTART_WORKER:
+                self._restart_worker()
+            elif cmd == ID_MENU_AUTOSTART:
+                set_autostart(not is_autostart_enabled())
+            elif cmd == ID_MENU_EXIT:
+                _user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
+        finally:
+            _user32.DestroyMenu(hmenu)
 
-    def hide_to_tray() -> None:
-        def _do_hide():
-            form = window.native
-            form.Hide()
-            tray = state.get("tray")
-            if tray is not None and not state["notified_tray"]:
-                state["notified_tray"] = True
-                try:
-                    tray.BalloonTipTitle = "Doubao2API 已转入后台运行"
-                    tray.BalloonTipText = "接口服务仍在运行。左键托盘图标可恢复窗口，右键可彻底退出。"
-                    tray.ShowBalloonTip(2200)
-                except Exception:
-                    pass
-        _ui_invoke(_do_hide)
+    def _on_message(self, hwnd, msg, wparam, lparam):
+        if msg == self._wm_taskbar_created and self._wm_taskbar_created:
+            self._tray_added = False
+            self._add_tray_icon(balloon=False)
+            return 0
+        if msg == WM_TRAYICON:
+            ev = lparam & 0xFFFF
+            if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                self.open_console()
+                return 0
+            if ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                self._show_context_menu()
+                return 0
+        elif msg == WM_CLOSE:
+            self._remove_tray_icon()
+            _user32.DestroyWindow(hwnd)
+            return 0
+        elif msg == WM_DESTROY:
+            self._remove_tray_icon()
+            _user32.PostQuitMessage(0)
+            return 0
+        return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-    def quit_app() -> None:
-        state["quitting"] = True
+    def run(self) -> None:
+        self._load_icon()
+        cls_name = "Doubao2APINativeTrayClass_%d" % os.getpid()
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc
+        wc.hInstance = self.hinst
+        wc.hIcon = self.hicon
+        wc.hIconSm = self.hicon
+        wc.lpszClassName = cls_name
+        if not _user32.RegisterClassExW(ctypes.byref(wc)):
+            raise OSError("RegisterClassExW failed: %d" % ctypes.get_last_error())
 
-        def _do_quit():
-            tray = state.pop("tray", None)
-            if tray is not None:
-                try:
-                    tray.Visible = False
-                    tray.Dispose()
-                except Exception:
-                    pass
-            try:
-                window.native.Close()
-            except Exception:
-                pass
-        _ui_invoke(_do_quit)
-
-    def on_closing():
-        if state["quitting"]:
-            return True
-        threading.Timer(0.02, hide_to_tray).start()
-        return False
-
-    window.events.closing += on_closing
-    doubao_server.set_show_window_callback(show_window)
-
-    def _bootstrap_tray() -> None:
-        # Wait briefly for window.native (BrowserForm) to be initialised.
-        for _ in range(50):
-            if getattr(window, "native", None) is not None:
-                break
-            time.sleep(0.05)
-
-        def _create_tray():
-            form = window.native
-            if os.path.isfile(ICON_PATH):
-                try:
-                    form.Icon = Icon(ICON_PATH)
-                except Exception:
-                    pass
-
-            tray = WinForms.NotifyIcon()
-            if os.path.isfile(ICON_PATH):
-                tray.Icon = Icon(ICON_PATH)
-            elif form.Icon is not None:
-                tray.Icon = form.Icon
-            tray.Text = "Doubao2API"
-
-            menu = WinForms.ContextMenuStrip()
-
-            item_show = WinForms.ToolStripMenuItem("显示窗口")
-            item_show.Click += lambda _s, _e: show_window()
-            menu.Items.Add(item_show)
-
-            item_browser = WinForms.ToolStripMenuItem("在浏览器中打开")
-            item_browser.Click += lambda _s, _e: webbrowser.open(url)
-            menu.Items.Add(item_browser)
-
-            menu.Items.Add(WinForms.ToolStripSeparator())
-
-            item_autostart = WinForms.ToolStripMenuItem("开机自启动")
-            item_autostart.Checked = is_autostart_enabled()
-
-            def _toggle_autostart(_s, _e):
-                target = not is_autostart_enabled()
-                if set_autostart(target):
-                    item_autostart.Checked = target
-
-            def _refresh_check(_s, _e):
-                item_autostart.Checked = is_autostart_enabled()
-
-            item_autostart.Click += _toggle_autostart
-            menu.Opening += _refresh_check
-            menu.Items.Add(item_autostart)
-
-            menu.Items.Add(WinForms.ToolStripSeparator())
-
-            item_exit = WinForms.ToolStripMenuItem("退出")
-            item_exit.Click += lambda _s, _e: quit_app()
-            menu.Items.Add(item_exit)
-
-            def _on_mouse_click(_s, args):
-                if args.Button == WinForms.MouseButtons.Left:
-                    show_window()
-
-            tray.ContextMenuStrip = menu
-            tray.MouseClick += _on_mouse_click
-            tray.DoubleClick += lambda _s, _e: show_window()
-            tray.Visible = True
-            state["tray"] = tray
-
-        _ui_invoke(_create_tray)
-
-    try:
-        webview.start(
-            func=_bootstrap_tray,
-            icon=ICON_PATH if os.path.isfile(ICON_PATH) else None,
+        self.hwnd = _user32.CreateWindowExW(
+            0, cls_name, "Doubao2API Tray", 0,
+            0, 0, 0, 0,
+            None, None, self.hinst, None,
         )
-    finally:
-        doubao_server.set_show_window_callback(None)
-        tray = state.pop("tray", None)
-        if tray is not None:
-            try:
-                tray.Visible = False
-                tray.Dispose()
-            except Exception:
-                pass
+        if not self.hwnd:
+            raise OSError("CreateWindowExW failed: %d" % ctypes.get_last_error())
+
+        self._add_tray_icon(balloon=self.show_balloon)
+        doubao_server.set_show_window_callback(self.open_console)
+        try:
+            msg = wintypes.MSG()
+            while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _user32.TranslateMessage(ctypes.byref(msg))
+                _user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            doubao_server.set_show_window_callback(None)
+            self._remove_tray_icon()
+            if self._owns_icon and self.hicon:
+                _user32.DestroyIcon(self.hicon)
+                self.hicon = None
 
 
 # --------------------------------------------------------------------------
@@ -324,7 +559,7 @@ def _run_webview_with_tray(url: str, start_minimized: bool) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Doubao2API Desktop Window")
+    ap = argparse.ArgumentParser(description="Doubao2API Lightweight Tray Service")
     ap.add_argument("--listen", default=None, help="override host:port from config.json")
     ap.add_argument("--session", default=app_config.SESSION_PATH)
     ap.add_argument("--refresh-session", action="store_true")
@@ -333,7 +568,7 @@ def main() -> int:
     ap.add_argument("--no-worker", action="store_true",
                     help="open console without auto-starting Camoufox")
     ap.add_argument("--minimized", action="store_true",
-                    help="start hidden in the system tray (used for boot autostart)")
+                    help="start silently in the system tray without opening a browser tab")
     args = ap.parse_args()
 
     cfg = app_config.load()
@@ -349,72 +584,64 @@ def main() -> int:
 
     probe = _probe_existing_instance(host, port_num)
     if probe == "woken":
-        # Already running in tray — existing window has been brought to front.
         return 0
-
-    owns_server = False
-    uvi_server = None
-    server_thread = None
-
-    if probe == "free":
-        owns_server = True
-        headless_override = False if args.show_browser else None
-        doubao_server.prepare_runtime(
-            listen="%s:%d" % (host, port_num),
-            session_path=args.session,
-            headless_override=headless_override,
-            refresh_session=args.refresh_session,
-            auto_start_worker=not args.no_worker,
+    if probe == "console":
+        open_in_browser(url)
+        return 0
+    if probe == "legacy":
+        _user32.MessageBoxW(
+            None,
+            "检测到本机 %s:%d 已被旧进程占用。\n请先关闭之前的旧窗口或进程后再启动。" % (connect_host, port_num),
+            "Doubao2API — 端口占用提示",
+            MB_OK | MB_ICONWARNING,
         )
+        return 2
 
-        import uvicorn
-        uvi_cfg = uvicorn.Config(
-            doubao_server.app,
-            host=host,
-            port=port_num,
-            log_level="warning",
-            access_log=False,
-        )
-        uvi_server = uvicorn.Server(uvi_cfg)
-        server_thread = threading.Thread(
-            target=uvi_server.run, name="uvicorn-gui", daemon=True
-        )
-        server_thread.start()
-        _wait_http_ready(host, port_num, timeout=12.0)
-        logs.info("server", "桌面端控制台已启动（支持关闭最小化到系统托盘） -> %s" % url)
+    headless_override = False if args.show_browser else None
+    doubao_server.prepare_runtime(
+        listen="%s:%d" % (host, port_num),
+        session_path=args.session,
+        headless_override=headless_override,
+        refresh_session=args.refresh_session,
+        auto_start_worker=not args.no_worker,
+    )
+
+    import uvicorn
+    uvi_cfg = uvicorn.Config(
+        doubao_server.app,
+        host=host,
+        port=port_num,
+        log_level="warning",
+        access_log=False,
+    )
+    uvi_server = uvicorn.Server(uvi_cfg)
+    server_thread = threading.Thread(
+        target=uvi_server.run, name="uvicorn-tray", daemon=True
+    )
+    server_thread.start()
+    if not _wait_http_ready(host, port_num, timeout=12.0):
+        logs.warn("server", "本地 HTTP 服务在 12 秒内未就绪，请检查端口或日志 -> %s" % url)
+    else:
+        logs.info("server", "轻量托盘服务已启动（无 WebView2/.NET 壳） -> %s" % url)
+
+    if not args.minimized:
+        open_in_browser(url)
 
     try:
-        if probe == "legacy":
-            import webview
-            html = (
-                "<!doctype html><meta charset='utf-8'>"
-                "<body style='font-family:Microsoft YaHei,sans-serif;padding:36px;background:#f6f8fb;color:#111827;'>"
-                "<h2 style='margin-top:0;'>端口 %d 正被旧进程占用</h2>"
-                "<p style='line-height:1.7;color:#4b5563;'>检测到本机 <code>%s:%d</code> 已被占用。"
-                "请先关闭之前的旧窗口或进程后再启动。</p>"
-                "</body>" % (port_num, connect_host, port_num)
-            )
-            webview.create_window("Doubao2API — 端口占用提示", html=html, width=620, height=280)
-            webview.start(icon=ICON_PATH if os.path.isfile(ICON_PATH) else None)
-            return 2
-
-        _run_webview_with_tray(url, start_minimized=args.minimized)
+        tray = NativeTrayApp(url=url, icon_path=ICON_PATH, show_balloon=args.minimized)
+        tray.run()
     except Exception as exc:
-        logs.warn("server", "桌面窗口启动异常 (%s)，已自动改为系统浏览器打开: %s" % (exc, url))
-        webbrowser.open(url)
-        if owns_server and server_thread is not None:
-            try:
-                while server_thread.is_alive():
-                    time.sleep(0.5)
-            except KeyboardInterrupt:
-                pass
+        logs.warn("server", "系统托盘初始化异常 (%s)，保持后台 HTTP 服务运行 -> %s" % (exc, url))
+        try:
+            while server_thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
     finally:
-        if owns_server:
-            if uvi_server is not None:
-                uvi_server.should_exit = True
-            if server_thread is not None:
-                server_thread.join(timeout=4.0)
-            doubao_server.shutdown_runtime()
+        logs.close()
+        uvi_server.should_exit = True
+        server_thread.join(timeout=4.0)
+        doubao_server.shutdown_runtime()
 
     return 0
 
