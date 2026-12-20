@@ -643,6 +643,25 @@ def parse_sse(raw: str) -> list[dict]:
     return events
 
 
+_RC_GEN_ID_RE = re.compile(r"rc_gen_image/([^~/?#.]+)")
+
+
+def _image_identity(url: str) -> str:
+    """Return a stable canonical identity for a Doubao generated image URL.
+
+    Doubao re-signs query tokens (x-expires/x-signature), rotates CDN hosts
+    (p3/p9/p26), and swaps ~tplv-... watermark/preview suffixes for the same
+    generated image. Comparing raw i.src strings treats a refreshed or
+    unwatermarked variant of the previous turn's image as brand new.
+    """
+    if not url:
+        return ""
+    m = _RC_GEN_ID_RE.search(url)
+    if m:
+        return "rc_gen_image/" + m.group(1)
+    return url.split("?", 1)[0].split("~", 1)[0]
+
+
 def extract_images(events: list[dict]) -> list[dict]:
     """Pull generated images out of the SSE stream (both block 2074 and 10084)."""
     found: dict[str, dict] = {}
@@ -844,6 +863,7 @@ class WorkerPage:
         self.thread_turns: int = 0
         self.thread_kind: str | None = None
         self.thread_key: str = ""
+        self.seen_image_keys: set[str] = set()
         self.fetch_conv_id: str = ""
         self.fetch_section_id: str = ""
         self.fetch_thread_turns: int = 0
@@ -873,6 +893,7 @@ class WorkerPage:
         self.thread_kind = None
         self.thread_turns = 0
         self.thread_key = ""
+        self.seen_image_keys.clear()
 
 
 class DoubaoWorker:
@@ -2188,6 +2209,7 @@ class DoubaoWorker:
         self._wait_for_composer(slot)
         self._dismiss_overlays(slot)
         slot.page.wait_for_timeout(800)
+        slot.seen_image_keys.clear()
 
     def _click_exact_button(self, slot: WorkerPage, labels: list[str],
                             max_children: int = 2) -> bool:
@@ -2265,6 +2287,7 @@ class DoubaoWorker:
         slot.work_mode = self._work_tab_active(slot)
         slot.thread_turns = 0
         slot.thread_kind = None
+        slot.seen_image_keys.clear()
 
     def _work_tab_active(self, slot: WorkerPage) -> bool:
         try:
@@ -2564,9 +2587,22 @@ class DoubaoWorker:
                 preserve_newlines=False,
             )
 
-        task["_baseline"] = page.evaluate("""() => Array.from(
-            new Set(Array.from(document.querySelectorAll('img'))
-              .map(i => i.src).filter(s => /rc_gen_image/.test(s))))""")
+        dom_keys = page.evaluate("""() => {
+          const imgKey = u => {
+            const s = String(u || '');
+            const m = s.match(/rc_gen_image\\/([^~/?#.]+)/);
+            return m ? ('rc_gen_image/' + m[1]) : s.split('?')[0].split('~')[0];
+          };
+          const out = new Set();
+          for (const i of document.querySelectorAll('img')) {
+            for (const u of [i.src, i.currentSrc]) {
+              if (u && /rc_gen_image/.test(u)) out.add(imgKey(u));
+            }
+          }
+          return Array.from(out);
+        }""")
+        slot.seen_image_keys.update(k for k in (dom_keys or []) if k)
+        task["_baseline"] = sorted(slot.seen_image_keys)
         slot.responses.clear()
         slot.fallback_responses.clear()
         slot.finished_req_ids.clear()
@@ -2576,6 +2612,8 @@ class DoubaoWorker:
         task["_reused_ui"] = bool(can_reuse)
         task["_fresh_since"] = 0.0
         task["_wait_eof_since"] = 0.0
+        task["_resp_done_at"] = 0.0
+        task["_sse_text"] = None
         slot.pending_prompt = prompt_text
         self._dismiss_overlays(slot)
 
@@ -2714,19 +2752,39 @@ class DoubaoWorker:
         task["_started"] = time.time()
         task["_next_poll_at"] = 0.0
 
+    def _remember_slot_images(self, slot: WorkerPage, images: list[dict]) -> None:
+        for img in images or []:
+            if not isinstance(img, dict):
+                continue
+            ident = _image_identity(str(img.get("url") or ""))
+            if ident:
+                slot.seen_image_keys.add(ident)
+            raw_key = str(img.get("key") or "").strip()
+            if raw_key:
+                key_ident = _image_identity(raw_key)
+                if key_ident:
+                    slot.seen_image_keys.add(key_ident)
+
     def _late_images(self, slot: WorkerPage, task: dict) -> list:
         try:
             found = slot.page.evaluate("""(base) => {
+              const imgKey = u => {
+                const s = String(u || '');
+                const m = s.match(/rc_gen_image\\/([^~/?#.]+)/);
+                return m ? ('rc_gen_image/' + m[1]) : s.split('?')[0].split('~')[0];
+              };
               const seen = new Set(base);
               const out = [];
               document.querySelectorAll('img').forEach(i => {
-                const src = i.src || '';
-                if (!/rc_gen_image/.test(src) || seen.has(src)) return;
+                const src = i.currentSrc || i.src || '';
+                if (!/rc_gen_image/.test(src)) return;
+                const k = imgKey(src);
+                if (!k || seen.has(k)) return;
                 const w = i.naturalWidth || 0, h = i.naturalHeight || 0;
                 // Keep decoded images >= 400px, or freshly-inserted rc_gen_image
                 // nodes still decoding (naturalWidth===0) as a last-chance fallback.
                 if (w > 0 && h > 0 && (w < 400 || h < 400)) return;
-                seen.add(src);
+                seen.add(k);
                 out.push({url: src, width: w || null, height: h || null});
               });
               return out;
@@ -2808,12 +2866,52 @@ class DoubaoWorker:
             task["_next_poll_at"] = now + 0.4
             return False
 
+        is_img_turn = bool(task.get("work") or task.get("image_model"))
+        resp = slot.responses[-1]
+        resp_finished = id(resp.request) in slot.finished_req_ids
+
+        # Fast & authoritative path: once the SSE stream for THIS request has
+        # finished, parse its response body directly instead of relying on DOM
+        # heuristics that can pick up a previous turn's image in reused tabs.
+        if resp_finished:
+            if task.get("_sse_text") is None:
+                try:
+                    task["_sse_text"] = resp.text()
+                except Exception as exc:
+                    self._log("读取响应流失败: %s" % exc)
+                    task["_sse_text"] = ""
+                task["_resp_done_at"] = now
+            text = task["_sse_text"]
+            sse_events = parse_sse(text)
+            sse_error = find_error(sse_events)
+            sse_images = extract_images(sse_events)
+            rendered = []
+            if is_img_turn and not sse_images and not sse_error:
+                rendered = self._late_images(slot, task)
+                if not rendered and (now - (task.get("_resp_done_at") or now)) < 4.0:
+                    task["_next_poll_at"] = now + 0.8
+                    return False
+            res = self._build_ui_result(task, text, rendered)
+            self._remember_slot_images(slot, res.get("images") or [])
+            self._remember_slot_images(slot, rendered)
+            if is_img_turn and not res.get("images"):
+                slot.reset_ui_thread()
+            task["result"] = res
+            return True
+
         state = page.evaluate("""(base) => {
+          const imgKey = u => {
+            const s = String(u || '');
+            const m = s.match(/rc_gen_image\\/([^~/?#.]+)/);
+            return m ? ('rc_gen_image/' + m[1]) : s.split('?')[0].split('~')[0];
+          };
           const seen = new Set(base);
           const fresh = Array.from(document.querySelectorAll('img')).filter(i => {
-            if (!/rc_gen_image/.test(i.src)) return false;
+            const src = i.currentSrc || i.src || '';
+            if (!/rc_gen_image/.test(src)) return false;
             if ((i.naturalWidth||0) < 400 || (i.naturalHeight||0) < 400) return false;
-            return !seen.has(i.src);
+            const k = imgKey(src);
+            return !!k && !seen.has(k);
           });
           const body = document.body.innerText || '';
           const tail = body.slice(-300);
@@ -2821,45 +2919,48 @@ class DoubaoWorker:
                   busy: /正在生成图片|正在思考|生成中|处理中|正在调度资源/.test(tail)};
         }""", task["_baseline"])
 
-        if state["fresh"] >= 1:
-            if not task.get("_fresh_since"):
-                task["_fresh_since"] = now
-            task["_quiet"] += 1
-            if task["_quiet"] < 2:
-                task["_next_poll_at"] = now + 1.2
-                return False
-        elif state["busy"]:
+        # Never interrupt an active generation while SSE is still streaming and
+        # the page explicitly reports it is thinking/generating.
+        if state["busy"]:
             task["_quiet"] = 0
+            task["_wait_eof_since"] = 0.0
             task["_last_tail"] = state["tail"]
             task["_next_poll_at"] = now + 1.2
             return False
+        elif state["fresh"] >= 1:
+            if not task.get("_fresh_since"):
+                task["_fresh_since"] = now
+            task["_quiet"] += 1
+            min_fresh_elapsed = 15.0 if is_img_turn else 3.0
+            if task["_quiet"] < 3 or (now - task["_started"]) < min_fresh_elapsed:
+                task["_next_poll_at"] = now + 1.2
+                return False
         elif state["tail"] == task["_last_tail"]:
             task["_quiet"] += 1
-            min_wait = 35 if (task.get("work") or task.get("image_model")) else 6
+            min_wait = 35 if is_img_turn else 6
             if task["_quiet"] < 3 or (now - task["_started"]) < min_wait:
                 task["_next_poll_at"] = now + 1.2
                 return False
         else:
             task["_quiet"] = 0
+            task["_wait_eof_since"] = 0.0
             task["_last_tail"] = state["tail"]
             task["_next_poll_at"] = now + 1.2
             return False
 
-        resp = slot.responses[-1]
-        resp_finished = id(resp.request) in slot.finished_req_ids
-        if not resp_finished:
-            if not task.get("_wait_eof_since"):
-                task["_wait_eof_since"] = now
-            wait_eof = now - task["_wait_eof_since"]
-            # Avoid blocking the single Playwright thread inside resp.text() while
-            # the SSE response is still open. Give it a short non-blocking grace window.
-            if wait_eof < 4.5:
-                task["_next_poll_at"] = now + 0.6
-                return False
+        if not task.get("_wait_eof_since"):
+            task["_wait_eof_since"] = now
+        wait_eof = now - task["_wait_eof_since"]
+        # Give work/image SSE streams generous time to close naturally so we
+        # prefer the request-scoped SSE payload over DOM fallback.
+        eof_grace = 15.0 if is_img_turn else 4.5
+        if wait_eof < eof_grace:
+            task["_next_poll_at"] = now + 0.8
+            return False
 
         text = ""
         rendered = self._late_images(slot, task)
-        if resp_finished or not rendered:
+        if not rendered:
             try:
                 text = resp.text()
             except Exception as exc:
@@ -2868,8 +2969,11 @@ class DoubaoWorker:
             self._log("标签页 %d 图片已渲染完成但响应流尚未关闭，直接使用页面结果避免阻塞其它标签页" % (slot.index + 1))
 
         res = self._build_ui_result(task, text, rendered)
-        if (task.get("work") or task.get("image_model")) and not res.get("images"):
-            slot.reset_ui_thread()
+        self._remember_slot_images(slot, res.get("images") or [])
+        self._remember_slot_images(slot, rendered)
+        # Never reuse a tab whose SSE stream was still open when we returned,
+        # otherwise its trailing output will pollute the next turn.
+        slot.reset_ui_thread()
         task["result"] = res
         return True
 
