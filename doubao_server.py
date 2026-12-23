@@ -2006,6 +2006,26 @@ async def images_generations(req: ImageRequest, request: Request):
                         headers={"Retry-After": str(max(1, int(actual_cd or 30)))},
                     ) from exc
 
+                if getattr(exc, "http_status", None) == 429 or getattr(exc, "code", None) == "cooldown_active":
+                    _cd_active, cd_rem, _cd_reason = _cooldown_is_cooling_down()
+                    logs.warn("request", "[#%s] 排队生图在冷却期内被拦截 (通道=%s): %s"
+                              % (req_id, fail_transport or "-", msg))
+                    rec = requests_tracker.finish(
+                        req_id, status="rate_limited", http_status=429,
+                        transport=fail_transport, error=msg,
+                        kind=kind, model=canonical, backend=(backend or "work-agent"),
+                    )
+                    finished = True
+                    usage_store.record(kind=kind, model=canonical, ok=False,
+                                       duration_s=rec["duration_s"])
+                    raise OpenAIHTTPException(
+                        status_code=429,
+                        detail=msg,
+                        error_type="rate_limit_error",
+                        code="rate_limit_exceeded",
+                        headers={"Retry-After": str(max(1, int(cd_rem or 30)))},
+                    ) from exc
+
                 if getattr(exc, "code", None) == "session_expired" or getattr(exc, "http_status", None) == 401:
                     _on_worker_session_expired()
                     rec = requests_tracker.finish(
@@ -2337,6 +2357,23 @@ async def chat_completions(req: ChatRequest, request: Request):
                         code="rate_limit_exceeded",
                         headers={"Retry-After": str(max(1, int(actual_cd or 30)))},
                     ) from exc
+                if getattr(exc, "http_status", None) == 429 or getattr(exc, "code", None) == "cooldown_active":
+                    _cd_active, cd_rem, _cd_reason = _cooldown_is_cooling_down()
+                    logs.warn("request", "[#%s] 排队对话在冷却期内被拦截 (通道=%s): %s"
+                              % (req_id, fail_transport or "-", msg))
+                    rec = requests_tracker.finish(req_id, status="rate_limited",
+                                                  http_status=429,
+                                                  transport=fail_transport, error=msg)
+                    finished = True
+                    usage_store.record(kind="chat", model=canonical, ok=False,
+                                       duration_s=rec["duration_s"])
+                    raise OpenAIHTTPException(
+                        status_code=429,
+                        detail=msg,
+                        error_type="rate_limit_error",
+                        code="rate_limit_exceeded",
+                        headers={"Retry-After": str(max(1, int(cd_rem or 30)))},
+                    ) from exc
                 if getattr(exc, "code", None) == "session_expired" or getattr(exc, "http_status", None) == 401:
                     _on_worker_session_expired()
                     rec = requests_tracker.finish(req_id, status="error",
@@ -2564,6 +2601,26 @@ async def _stream_chat_completion(
                 headers={"Retry-After": str(max(1, int(actual_cd or 30)))},
             ) from exc
         if isinstance(exc, DoubaoError) and (
+            getattr(exc, "http_status", None) == 429
+            or getattr(exc, "code", None) == "cooldown_active"
+        ):
+            msg = str(exc)
+            _cd_active, cd_rem, _cd_reason = _cooldown_is_cooling_down()
+            logs.warn("request", "[#%s] 流式排队对话在冷却期内被拦截 (通道=%s): %s"
+                      % (req_id, fail_transport or "-", msg))
+            requests_tracker.finish(
+                req_id, status="rate_limited", http_status=429,
+                transport=fail_transport, error=msg,
+            )
+            usage_store.record(kind="chat", model=canonical, ok=False, duration_s=dur)
+            raise OpenAIHTTPException(
+                status_code=429,
+                detail=msg,
+                error_type="rate_limit_error",
+                code="rate_limit_exceeded",
+                headers={"Retry-After": str(max(1, int(cd_rem or 30)))},
+            ) from exc
+        if isinstance(exc, DoubaoError) and (
             getattr(exc, "code", None) == "session_expired"
             or getattr(exc, "http_status", None) == 401
         ):
@@ -2723,12 +2780,22 @@ async def _stream_chat_completion(
                         err_ev = _openai_error_payload(msg, "rate_limit_error", code="rate_limit_exceeded")
                     elif isinstance(exc, DoubaoError):
                         msg = str(exc)
-                        if getattr(exc, "code", None) == "session_expired" or getattr(exc, "http_status", None) == 401:
+                        if getattr(exc, "http_status", None) == 429 or getattr(exc, "code", None) == "cooldown_active":
+                            rec = requests_tracker.finish(req_id, status="rate_limited",
+                                                          http_status=429,
+                                                          transport=fail_transport, error=msg)
+                            err_ev = _openai_error_payload(msg, "rate_limit_error", code="rate_limit_exceeded")
+                        elif getattr(exc, "code", None) == "session_expired" or getattr(exc, "http_status", None) == 401:
                             _on_worker_session_expired()
-                        rec = requests_tracker.finish(req_id, status="error",
-                                                      http_status=502,
-                                                      transport=fail_transport, error=msg)
-                        err_ev = _openai_error_payload(msg, "server_error", code="upstream_error")
+                            rec = requests_tracker.finish(req_id, status="error",
+                                                          http_status=401,
+                                                          transport=fail_transport, error=msg)
+                            err_ev = _openai_error_payload(msg, "authentication_error", code="session_expired")
+                        else:
+                            rec = requests_tracker.finish(req_id, status="error",
+                                                          http_status=502,
+                                                          transport=fail_transport, error=msg)
+                            err_ev = _openai_error_payload(msg, "server_error", code="upstream_error")
                     else:
                         raw_err = "%s: %s" % (type(exc).__name__, exc)
                         rec = requests_tracker.finish(req_id, status="error",
@@ -2844,9 +2911,16 @@ def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 def _listen_info() -> dict[str, Any]:
-    host = _state["listen_host"]
+    host = str(_state["listen_host"] or "127.0.0.1").strip().strip("[]")
     port = _state["listen_port"]
-    connect_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    if host == "0.0.0.0":
+        connect_host = "127.0.0.1"
+    elif host == "::":
+        connect_host = "[::1]"
+    elif ":" in host:
+        connect_host = "[%s]" % host
+    else:
+        connect_host = host
     return {
         "host": host,
         "port": port,
@@ -3864,10 +3938,10 @@ def prepare_runtime(*, listen: str | None = None,
     cfg = app_config.load()
     if listen:
         h, _, p = listen.rpartition(":")
-        host = h or "127.0.0.1"
+        host = (h or "127.0.0.1").strip().strip("[]")
         port_num = int(p)
     else:
-        host = cfg["host"]
+        host = str(cfg["host"] or "127.0.0.1").strip().strip("[]")
         port_num = int(cfg["port"])
 
     _state["listen_host"] = host
@@ -3912,15 +3986,17 @@ def shutdown_runtime() -> None:
             except Exception:
                 pass
             _img_http_client = None
+    logs.close()
 
 
 def check_port_available(host: str, port_num: int) -> bool:
-    family = socket.AF_INET6 if ":" in (host or "") else socket.AF_INET
+    clean_host = str(host or "127.0.0.1").strip().strip("[]")
+    family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
     probe = socket.socket(family, socket.SOCK_STREAM)
     try:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        probe.bind((host, port_num))
+        probe.bind((clean_host, port_num))
         return True
     except OSError:
         return False
@@ -3943,10 +4019,11 @@ def main() -> int:
     cfg = app_config.load()
     if args.listen:
         host, _, port_str = args.listen.rpartition(":")
-        host = host or "127.0.0.1"
+        host = (host or "127.0.0.1").strip().strip("[]")
         port_num = int(port_str)
     else:
-        host, port_num = cfg["host"], int(cfg["port"])
+        host = str(cfg["host"] or "127.0.0.1").strip().strip("[]")
+        port_num = int(cfg["port"])
 
     if not check_port_available(host, port_num):
         print("[doubao2api] 端口 %d 已被占用（可能已有另一个 doubao2api 正在运行）。" % port_num)

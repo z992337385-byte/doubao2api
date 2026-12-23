@@ -807,7 +807,14 @@ class NativeTrayApp:
         def _do() -> None:
             try:
                 res = doubao_server.restart_worker_async()
-                if res is False or (isinstance(res, dict) and res.get("ok") is False):
+                if isinstance(res, tuple):
+                    ok = bool(res[0]) if len(res) > 0 else False
+                    detail = str(res[1]) if len(res) > 1 and res[1] else ""
+                    if not ok:
+                        msg = detail or "浏览器正在启动或重启中，请稍候再试。"
+                        self._notify("Doubao2API", msg, NIIF_WARNING)
+                        return
+                elif res is False or (isinstance(res, dict) and res.get("ok") is False):
                     detail = res.get("detail") if isinstance(res, dict) else None
                     msg = str(detail) if detail else "浏览器正在启动或重启中，请稍候再试。"
                     self._notify("Doubao2API", msg, NIIF_WARNING)

@@ -50,6 +50,7 @@ WHITELISTED_DIRS: dict[str, set[str]] = {
     "assets": {".ico", ".png", ".svg", ".webp"},
     "static": {".html", ".css", ".js", ".mjs", ".ico", ".png", ".svg", ".webp", ".woff", ".woff2"},
     "scripts": {".py", ".cmd", ".ps1", ".txt"},
+    "tests": {".py"},
 }
 
 # Security blacklist enforced at EVERY depth of the final archive manifest.

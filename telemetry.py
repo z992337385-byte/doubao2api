@@ -487,7 +487,14 @@ class LogHub:
     def close(self) -> None:
         with self._cond:
             self._closed = True
+            subs = list(self._subscribers)
             self._cond.notify_all()
+        for sub in subs:
+            try:
+                if not sub.loop.is_closed():
+                    sub.loop.call_soon_threadsafe(self._deliver_drop_oldest, sub.queue, None)
+            except Exception:
+                pass
         self._close_file()
 
     def reopen(self) -> None:
