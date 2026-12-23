@@ -1,26 +1,86 @@
 (() => {
   "use strict";
 
+  const MAX_LOG_ENTRIES = 900;
+  const DEFAULT_API_TIMEOUT_MS = 15000;
+  const SSE_BACKOFF_MS = [2000, 4000, 8000, 30000];
+  const ALLOWED_IMG_MIME_RE = /^image\/(png|jpeg|webp|gif|avif)$/;
+  const DEFAULT_REPO_URL = "https://github.com/z992337385-byte/doubao2api";
+  const DEFAULT_PG_IMG_PLACEHOLDER = `<div class="muted" style="padding:60px 20px;text-align:center;">在左侧选好模型和比例后点击“开始生成图片”，生成的图片会直接显示在这里（点击图片可放大查看原图或保存）。</div>`;
+
+  const RATIO_LABELS = {
+    auto: "自动 (auto)",
+    "1:1": "1:1 方形",
+    "16:9": "16:9 横屏宽画幅",
+    "9:16": "9:16 竖屏手机壁纸",
+    "4:3": "4:3 标准横图",
+    "3:4": "3:4 标准竖图",
+    "3:2": "3:2 摄影横图",
+    "2:3": "2:3 摄影竖图",
+    "21:9": "21:9 电影超宽屏",
+    "9:21": "9:21 超长竖屏",
+  };
+
+  const FORCE_RATIO_LABELS = {
+    "": "跟随调用方请求（不覆盖）",
+    "3:4": "3:4 竖图（适合阅读页 / 竖版漫画，画面显大）",
+    "2:3": "2:3 竖图（长竖版漫画）",
+    "9:16": "9:16 手机竖屏",
+    "9:21": "9:21 超长竖屏",
+    "1:1": "1:1 方形",
+    "4:3": "4:3 标准横图",
+    "3:2": "3:2 摄影横图",
+    "16:9": "16:9 宽屏横图",
+    "21:9": "21:9 超宽电影屏",
+    auto: "auto（由豆包自动决定）",
+  };
+
+  const EFFORT_LABELS = {
+    low: "low 低档（最快，约 30 秒）",
+    medium: "medium 中档（约 54 秒）",
+    high: "high 高档",
+    extra_high: "extra_high 极高档",
+    max: "max 最高档",
+  };
+
   const state = {
     activeTab: localStorage.getItem("db2api_tab") || "account",
     theme: localStorage.getItem("db2api_theme") || "light",
     adminToken: sessionStorage.getItem("db2api_admin_token") || "",
+    authStatus: null,
+    authBlocked: false,
     revealApiKey: false,
+    fullApiKey: "",
+    fullApiKeyLoaded: false,
+    fullApiKeyKeySig: "",
     overview: null,
+    meta: {
+      version: "0.2.1",
+      repo_url: DEFAULT_REPO_URL,
+      max_image_n: 4,
+      supported_ratios: null,
+      effort_levels: null,
+    },
     accountData: null,
     models: [],
     defaultImageModel: "seedream-5.5",
-    logSeq: 0,
+    togglingModels: new Set(),
+    lastLogSeq: 0,
     allLogs: [],
     logStream: null,
+    logSseTimer: null,
+    logSseBackoffIdx: 0,
     activeSnippet: "client",
     chatHistory: [],
     drawing: false,
     chatting: false,
     drawAbort: null,
     chatAbort: null,
+    galleryObjectUrls: [],
     adminPasswordSet: false,
     clearAdminPassword: false,
+    configDirty: false,
+    cfgBannerSig: "",
     pollTimer: null,
     updateInfo: null,
     checkingUpdate: false,
@@ -28,9 +88,24 @@
     detailPromptText: "",
     lastAccountSig: "",
     lastRequestsSig: "",
+    cooldownBannerMode: "",
+    cooldownBannerReason: "",
+    quotaBannerSig: "",
+    inflight: {},
+    reqSeq: {},
+    lastModalTrigger: null,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function nextSeq(key) {
+    state.reqSeq[key] = (state.reqSeq[key] || 0) + 1;
+    return state.reqSeq[key];
+  }
+
+  function isCurrentSeq(key, seq) {
+    return state.reqSeq[key] === seq;
+  }
 
   function hasSelectionInside(el) {
     if (!el) return false;
@@ -47,11 +122,29 @@
     return `${secret.slice(0, 6)}****${secret.slice(-4)}`;
   }
 
+  function sanitizeImageMime(rawMime) {
+    if (!rawMime) return "image/png";
+    const m = String(rawMime).trim().toLowerCase();
+    return ALLOWED_IMG_MIME_RE.test(m) ? m : null;
+  }
+
   function mimeToExt(mime) {
     if (mime === "image/webp") return "webp";
     if (mime === "image/jpeg") return "jpg";
     if (mime === "image/gif") return "gif";
+    if (mime === "image/avif") return "avif";
     return "png";
+  }
+
+  function b64ToBlob(b64, mime) {
+    const clean = String(b64 || "").replace(/\s+/g, "");
+    const binary = atob(clean);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
   }
 
   function esc(str) {
@@ -61,6 +154,31 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function normalizeSafeHttpUrl(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s || /[\u0000-\u001f\u007f\s"'<>`]/.test(s)) return null;
+    try {
+      const parsed = new URL(s);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+
+  function isSafeHttpUrl(url) {
+    return normalizeSafeHttpUrl(url) !== null;
+  }
+
+  function isSafeLightboxSrc(src) {
+    const s = String(src || "").trim();
+    if (!s) return false;
+    if (s.startsWith("blob:")) {
+      return state.galleryObjectUrls.includes(s);
+    }
+    return isSafeHttpUrl(s);
   }
 
   function fmtTime(ts) {
@@ -81,72 +199,320 @@
 
   function toast(msg, kind = "ok") {
     const stack = $("toast-stack");
+    if (!stack) return;
+    const text = String(msg);
     const existing = Array.from(stack.children).find(
-      (node) => node.dataset.msg === String(msg) && node.dataset.kind === kind
+      (node) => node.dataset.msg === text && node.dataset.kind === kind
     );
+    const scheduleDismiss = (node) => {
+      if (node._hideTimer) clearTimeout(node._hideTimer);
+      if (node._removeTimer) clearTimeout(node._removeTimer);
+      node._hideTimer = setTimeout(() => {
+        node.style.opacity = "0";
+        node._removeTimer = setTimeout(() => node.remove(), 220);
+      }, 3400);
+    };
     if (existing) {
       if (existing._hideTimer) clearTimeout(existing._hideTimer);
+      if (existing._removeTimer) clearTimeout(existing._removeTimer);
       existing.style.opacity = "1";
-      existing._hideTimer = setTimeout(() => {
-        existing.style.opacity = "0";
-        setTimeout(() => existing.remove(), 220);
-      }, 3400);
+      scheduleDismiss(existing);
       return;
     }
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
-    el.dataset.msg = String(msg);
+    el.dataset.msg = text;
     el.dataset.kind = kind;
-    el.textContent = msg;
+    el.textContent = text;
     stack.appendChild(el);
-    el._hideTimer = setTimeout(() => {
-      el.style.opacity = "0";
-      setTimeout(() => el.remove(), 220);
-    }, 3400);
+    scheduleDismiss(el);
   }
 
-  async function copyText(text, label = "已复制到剪贴板") {
+  async function copyText(text, label = "已复制到剪贴板", kind = "ok") {
+    const val = String(text ?? "");
     try {
-      await navigator.clipboard.writeText(text);
-      toast(label, "ok");
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(val);
+        toast(label, kind);
+        return true;
+      }
+      throw new Error("clipboard unavailable");
     } catch {
       const ta = document.createElement("textarea");
-      ta.value = text;
+      ta.value = val;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "0";
+      ta.style.left = "0";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
       document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
-      toast(label, "ok");
+      let ok = false;
+      try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ok = Boolean(document.execCommand && document.execCommand("copy"));
+      } catch {
+        ok = false;
+      } finally {
+        ta.remove();
+      }
+      if (ok) {
+        toast(label, kind);
+      } else {
+        toast("复制失败，请手动选中复制", "warn");
+      }
+      return ok;
     }
+  }
+
+  async function withBusy(btn, fn, busyText = "") {
+    if (btn && btn.dataset.busy === "1") return;
+    const hadBusyText = Boolean(btn && busyText);
+    const prevText = hadBusyText ? btn.textContent : "";
+    if (btn) {
+      btn.dataset.busy = "1";
+      btn.disabled = true;
+      if (hadBusyText) btn.textContent = busyText;
+    }
+    try {
+      return await fn();
+    } finally {
+      if (btn) {
+        delete btn.dataset.busy;
+        if (hadBusyText) btn.textContent = prevText;
+        btn.disabled = btn.dataset.forceDisabled === "1";
+      }
+    }
+  }
+
+  function openModal(backdropId, focusId) {
+    const backdrop = $(backdropId);
+    if (!backdrop) return;
+    if (!backdrop.classList.contains("open")) {
+      state.lastModalTrigger = document.activeElement;
+    }
+    backdrop.classList.add("open");
+    if (focusId) {
+      requestAnimationFrame(() => {
+        const target = $(focusId);
+        if (target && !target.disabled && typeof target.focus === "function") {
+          target.focus();
+        }
+      });
+    }
+  }
+
+  function closeModal(backdropId) {
+    const backdrop = $(backdropId);
+    if (!backdrop) return;
+    backdrop.classList.remove("open");
+    const anyOpen = document.querySelector(".modal-backdrop.open");
+    if (!anyOpen && state.lastModalTrigger && document.contains(state.lastModalTrigger)) {
+      try {
+        state.lastModalTrigger.focus();
+      } catch {
+        /* ignore */
+      }
+      state.lastModalTrigger = null;
+    }
+  }
+
+  function revokeGalleryObjectUrls() {
+    if (!state.galleryObjectUrls.length) return;
+    const lightboxImg = $("lightbox-img");
+    if (lightboxImg && state.galleryObjectUrls.includes(lightboxImg.src)) {
+      closeLightbox();
+    }
+    for (const url of state.galleryObjectUrls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        /* ignore */
+      }
+    }
+    state.galleryObjectUrls = [];
+  }
+
+  function closeLightbox() {
+    closeModal("modal-lightbox");
+    const img = $("lightbox-img");
+    const dl = $("lightbox-download");
+    if (img) {
+      img.src = "";
+      img.removeAttribute("src");
+    }
+    if (dl) {
+      dl.removeAttribute("href");
+    }
+  }
+
+  function openLightbox(src, filename = "doubao.png") {
+    if (!isSafeLightboxSrc(src)) {
+      toast("图片地址无效或不安全，已拦截预览", "warn");
+      return;
+    }
+    const safeName = String(filename || "doubao.png").replace(/[\\/:*?"<>|]+/g, "_");
+    const img = $("lightbox-img");
+    const dl = $("lightbox-download");
+    if (img) img.src = src;
+    if (dl) {
+      dl.href = src;
+      dl.download = safeName;
+    }
+    openModal("modal-lightbox", "lightbox-close");
+  }
+
+  function setSidebarStatus(text, className, subText) {
+    const statusEl = $("sb-status-text");
+    const subEl = $("sb-status-sub");
+    const mobileEl = $("mobile-status-text");
+    if (statusEl) {
+      statusEl.textContent = text;
+      statusEl.className = className;
+    }
+    if (subEl && subText !== undefined) {
+      subEl.textContent = subText;
+    }
+    if (mobileEl) {
+      mobileEl.textContent = text;
+      mobileEl.className = className;
+    }
+  }
+
+  function applyAuthModalCopy(authStatus, errMsg = "") {
+    const desc = $("admin-auth-desc");
+    const input = $("admin-auth-input");
+    const submitBtn = $("btn-admin-auth-submit");
+    const hasPwd = Boolean(authStatus && authStatus.has_admin_password);
+    const canKey = Boolean(authStatus && authStatus.can_use_api_key);
+    let text = "当前正在通过非本机地址访问控制台，请输入在“服务配置”中设置的管理密码：";
+    let placeholder = "请输入管理密码";
+    if (authStatus && !hasPwd && !canKey) {
+      text = "当前正在通过非本机地址访问控制台，但尚未设置管理密码。请先在本机 (127.0.0.1) 打开“服务配置”设置管理密码后再远程访问。";
+      placeholder = "请先在本机设置管理密码";
+    } else if (!hasPwd && canKey) {
+      text = "当前正在通过非本机地址访问控制台，请输入管理密码或 API Key：";
+      placeholder = "请输入管理密码或 API Key";
+    }
+    if (errMsg) {
+      text += `（${errMsg}）`;
+    }
+    if (desc) desc.textContent = text;
+    if (input) input.placeholder = placeholder;
+    if (submitBtn) submitBtn.disabled = false;
+  }
+
+  function enterAuthRequiredState(authStatus, reason = "") {
+    state.authBlocked = true;
+    stopPolling();
+    disconnectLogStream(true);
+    setSidebarStatus("需要鉴权", "status-text starting", "请先验证管理密码");
+    applyAuthModalCopy(authStatus || state.authStatus, reason);
+    openModal("modal-admin-auth", "admin-auth-input");
   }
 
   async function api(path, opts = {}) {
-    const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    const {
+      timeoutMs = DEFAULT_API_TIMEOUT_MS,
+      signal: externalSignal,
+      suppressAuthModal = false,
+      headers: customHeaders,
+      ...fetchOpts
+    } = opts;
+
+    const headers = { "Content-Type": "application/json", ...(customHeaders || {}) };
     if (path.startsWith("/api/admin/") && state.adminToken && !headers["X-Admin-Token"]) {
       headers["X-Admin-Token"] = state.adminToken;
     }
-    const init = { ...opts, headers };
-    const resp = await fetch(path, init);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      if (path.startsWith("/api/admin/") && (resp.status === 401 || resp.status === 403)) {
-        const modal = $("modal-admin-auth");
-        if (modal) modal.classList.add("open");
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer = null;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
-      throw new Error(data.detail || (data.error && data.error.message) || `HTTP ${resp.status}`);
     }
-    return data;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+
+    try {
+      const resp = await fetch(path, { ...fetchOpts, headers, signal: controller.signal });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data.detail || (data.error && data.error.message) || `HTTP ${resp.status}`;
+        const err = new Error(msg);
+        err.status = resp.status;
+        err.isAuthError = path.startsWith("/api/admin/") && (resp.status === 401 || resp.status === 403);
+        if (err.isAuthError && !suppressAuthModal) {
+          enterAuthRequiredState(state.authStatus, msg);
+        }
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      if (timedOut) {
+        const tErr = new Error("请求超时，请检查本地服务响应");
+        tErr.isTimeout = true;
+        throw tErr;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
   }
 
-  // ---------------- Theme & Navigation ----------------
+  // ---------------- Theme, Mobile Drawer & Navigation ----------------
 
   function applyTheme(theme) {
     state.theme = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", state.theme);
     localStorage.setItem("db2api_theme", state.theme);
+    const moon = $("icon-moon");
+    const sun = $("icon-sun");
+    const btn = $("btn-theme");
+    const isDark = state.theme === "dark";
+    if (moon) moon.style.display = isDark ? "none" : "block";
+    if (sun) sun.style.display = isDark ? "block" : "none";
+    if (btn) {
+      const label = isDark ? "切换为浅色外观" : "切换为深色外观";
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+    }
+  }
+
+  function setMobileSidebarOpen(open) {
+    const sidebar = $("app-sidebar");
+    const backdrop = $("sidebar-backdrop");
+    const btn = $("btn-mobile-menu");
+    if (sidebar) sidebar.classList.toggle("open", open);
+    if (backdrop) backdrop.classList.toggle("open", open);
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
   function switchTab(tab) {
+    const prevTab = state.activeTab;
+    if (prevTab === "playground" && tab !== "playground" && state.galleryObjectUrls.length) {
+      revokeGalleryObjectUrls();
+      const box = $("pg-img-result");
+      if (box && !state.drawing) {
+        box.innerHTML = DEFAULT_PG_IMG_PLACEHOLDER;
+        const timerEl = $("pg-img-timer");
+        if (timerEl) timerEl.textContent = "准备就绪";
+      }
+    }
+
     state.activeTab = tab;
     localStorage.setItem("db2api_tab", tab);
     document.querySelectorAll("#sidebar-nav .nav-item").forEach((btn) => {
@@ -155,126 +521,330 @@
     document.querySelectorAll(".view-pane").forEach((pane) => {
       pane.classList.toggle("active", pane.id === `view-${tab}`);
     });
+    setMobileSidebarOpen(false);
     refreshCurrentTab();
   }
 
   function refreshCurrentTab() {
+    if (state.authBlocked) return;
     if (state.activeTab !== "logs") {
-      disconnectLogStream();
+      disconnectLogStream(false);
     }
     switch (state.activeTab) {
       case "logs":
-        pollLogs(false);
+        if (state.allLogs.length > 0 && state.lastLogSeq > 0) {
+          renderLogs();
+          pollLogs(true, { connectAfter: true });
+        } else {
+          pollLogs(false, { connectAfter: true });
+        }
         break;
       case "account":
-        loadAccount(true);
+        loadAccount(true, { force: true });
         break;
       case "access":
-        if (!state.models.length) loadModels().then(renderAccess);
-        else renderAccess();
+        Promise.allSettled([
+          !state.models.length ? loadModels({ force: true }) : Promise.resolve(),
+          ensureFullApiKey(true),
+        ]).then(() => renderAccess());
         break;
       case "models":
-        loadModels();
+        loadModels({ force: true });
         break;
       case "requests":
-        loadRequests();
+        loadRequests({ force: true });
         break;
       case "usage":
-        loadUsage();
+        loadUsage({ force: true });
         break;
       case "config":
-        loadConfigForm();
+        if (!state.configDirty) {
+          loadConfigForm({ force: true });
+        } else {
+          renderConfigRestartBanner();
+        }
         break;
       case "playground":
         syncPlaygroundMeta();
+        ensureFullApiKey(true);
         break;
       case "version":
-        loadVersion();
+        loadVersion({ force: true });
         break;
+    }
+  }
+
+  // ---------------- Metadata & Full API Key Helpers ----------------
+
+  function hasConfiguredApiKey() {
+    const cfg = state.overview && state.overview.config;
+    if (cfg && typeof cfg.has_api_key === "boolean") return cfg.has_api_key;
+    if (cfg && (cfg.api_key || cfg.api_key_masked)) return true;
+    return Boolean(state.fullApiKey);
+  }
+
+  function getMaskedApiKey() {
+    const cfg = state.overview && state.overview.config;
+    if (cfg && cfg.api_key_masked) return cfg.api_key_masked;
+    if (state.fullApiKey) return maskSecret(state.fullApiKey);
+    if (cfg && cfg.api_key) return maskSecret(cfg.api_key);
+    return "";
+  }
+
+  async function ensureFullApiKey(silent = true) {
+    if (!hasConfiguredApiKey()) {
+      state.fullApiKey = "";
+      state.fullApiKeyLoaded = true;
+      return "";
+    }
+    if (state.fullApiKeyLoaded && state.fullApiKey) {
+      return state.fullApiKey;
+    }
+    if (state.inflight.fullApiKey) {
+      return state.inflight.fullApiKey;
+    }
+    const p = api("/api/admin/config")
+      .then((res) => {
+        const key = (res && res.config && res.config.api_key) || "";
+        state.fullApiKey = key;
+        state.fullApiKeyLoaded = true;
+        return key;
+      })
+      .catch((err) => {
+        if (!silent && !err.isAuthError) {
+          toast(`读取完整 API Key 失败: ${err.message}`, "warn");
+        }
+        return "";
+      })
+      .finally(() => {
+        delete state.inflight.fullApiKey;
+      });
+    state.inflight.fullApiKey = p;
+    return p;
+  }
+
+  function syncSelectOptions(selectEl, values, labelMap, extraFirst = null) {
+    if (!selectEl || !Array.isArray(values) || !values.length) return;
+    const desired = extraFirst !== null ? [extraFirst, ...values] : [...values];
+    const currentValues = Array.from(selectEl.options).map((o) => o.value);
+    if (
+      currentValues.length === desired.length &&
+      currentValues.every((v, idx) => v === String(desired[idx]))
+    ) {
+      return;
+    }
+    const prevVal = selectEl.value;
+    selectEl.innerHTML = desired
+      .map((val) => {
+        const s = String(val);
+        const lbl = labelMap[s] || s;
+        return `<option value="${esc(s)}">${esc(lbl)}</option>`;
+      })
+      .join("");
+    if (desired.map(String).includes(prevVal)) {
+      selectEl.value = prevVal;
+    }
+  }
+
+  function applyServerMeta(ov) {
+    if (!ov) return;
+    const meta = ov.meta || {};
+    if (meta.version || ov.version) {
+      state.meta.version = String(meta.version || ov.version);
+    }
+    if (meta.repo_url && isSafeHttpUrl(meta.repo_url)) {
+      state.meta.repo_url = meta.repo_url.replace(/\/$/, "");
+    }
+    const verText = fmtVer(state.meta.version);
+    const sbVer = $("sb-version");
+    if (sbVer) sbVer.textContent = verText;
+    const curVer = $("ver-current");
+    if (curVer) curVer.textContent = verText;
+    const ghLink = $("link-github-release");
+    if (ghLink && (!state.updateInfo || !isSafeHttpUrl(state.updateInfo.release_url))) {
+      ghLink.href = `${state.meta.repo_url}/releases`;
+    }
+
+    const maxN = Number(meta.max_image_n);
+    if (Number.isInteger(maxN) && maxN >= 1 && maxN <= 10) {
+      state.meta.max_image_n = maxN;
+      const nSel = $("pg-img-n");
+      if (nSel) {
+        const vals = Array.from({ length: maxN }, (_, i) => String(i + 1));
+        const labels = {};
+        vals.forEach((v) => {
+          labels[v] = `${v} 张`;
+        });
+        syncSelectOptions(nSel, vals, labels);
+      }
+    }
+
+    if (Array.isArray(meta.supported_ratios) && meta.supported_ratios.length) {
+      state.meta.supported_ratios = meta.supported_ratios;
+      syncSelectOptions($("pg-img-size"), meta.supported_ratios, RATIO_LABELS);
+      if (!state.configDirty) {
+        syncSelectOptions($("cfg-force-ratio"), meta.supported_ratios, FORCE_RATIO_LABELS, "");
+      }
+    }
+
+    if (Array.isArray(meta.effort_levels) && meta.effort_levels.length) {
+      state.meta.effort_levels = meta.effort_levels;
+      syncSelectOptions($("pg-img-effort"), meta.effort_levels, EFFORT_LABELS);
+      if (!state.configDirty) {
+        syncSelectOptions($("cfg-effort"), meta.effort_levels, EFFORT_LABELS);
+      }
+    }
+  }
+
+  function syncOverviewApiKeyState(ov) {
+    const cfg = (ov && ov.config) || {};
+    const keySig = `${Boolean(cfg.has_api_key)}|${cfg.api_key_masked || ""}|${cfg.api_key ? "plain" : ""}`;
+    if (cfg.api_key) {
+      state.fullApiKey = cfg.api_key;
+      state.fullApiKeyLoaded = true;
+      state.fullApiKeyKeySig = keySig;
+    } else if (cfg.has_api_key === false) {
+      state.fullApiKey = "";
+      state.fullApiKeyLoaded = true;
+      state.fullApiKeyKeySig = keySig;
+    } else if (keySig !== state.fullApiKeyKeySig) {
+      state.fullApiKey = "";
+      state.fullApiKeyLoaded = false;
+      state.fullApiKeyKeySig = keySig;
     }
   }
 
   // ---------------- Overview & Sidebar Status ----------------
 
-  async function pollOverview() {
-    try {
-      const ov = await api("/api/admin/overview");
-      state.overview = ov;
-      renderSidebar(ov);
-      if (state.activeTab === "access") renderAccess();
-      if (state.activeTab === "playground") syncPlaygroundMeta();
-    } catch {
-      $("sb-status-text").textContent = "连接断开";
-      $("sb-status-text").className = "status-text error";
-      $("sb-status-sub").textContent = "无法连接本地服务";
-    }
+  async function pollOverview({ force = false } = {}) {
+    if (state.authBlocked) return false;
+    if (!force && state.inflight.overview) return state.inflight.overview;
+    const seq = nextSeq("overview");
+
+    const p = api("/api/admin/overview")
+      .then((ov) => {
+        if (!isCurrentSeq("overview", seq)) return true;
+        state.overview = ov;
+        syncOverviewApiKeyState(ov);
+
+        applyServerMeta(ov);
+        renderSidebar(ov);
+        if (state.activeTab === "access") renderAccess();
+        if (state.activeTab === "playground") syncPlaygroundMeta();
+        if (state.activeTab === "config") renderConfigRestartBanner();
+        return true;
+      })
+      .catch((err) => {
+        if (!isCurrentSeq("overview", seq)) return false;
+        if (err && err.isAuthError) {
+          return "auth_error";
+        }
+        setSidebarStatus("连接断开", "status-text error", "无法连接本地服务");
+        return false;
+      })
+      .finally(() => {
+        if (state.inflight.overview === p) delete state.inflight.overview;
+      });
+    state.inflight.overview = p;
+    return p;
   }
 
   function renderSidebar(ov) {
-    $("sb-version").textContent = `v${ov.version}`;
     const w = ov.worker || {};
     const op = ov.worker_op;
-    const statusEl = $("sb-status-text");
-    const subEl = $("sb-status-sub");
     const toggleBtn = $("btn-worker-toggle");
+    const restartBtn = $("btn-worker-restart");
 
     const activeCount = (ov.active_requests || []).length + (w.queue_depth || 0);
     const cd = ov.cooldown || {};
     const badge = $("nav-req-badge");
-    if (cd.active) {
-      badge.style.display = "inline-block";
-      badge.textContent = `冷却 ${Math.ceil(cd.remaining_s)}s`;
-    } else if (activeCount > 0) {
-      badge.style.display = "inline-block";
-      badge.textContent = String(activeCount);
-    } else {
-      badge.style.display = "none";
+    if (badge) {
+      if (cd.active) {
+        badge.style.display = "inline-block";
+        badge.textContent = `冷却 ${Math.ceil(cd.remaining_s)}s`;
+      } else if (activeCount > 0) {
+        badge.style.display = "inline-block";
+        badge.textContent = String(activeCount);
+      } else {
+        badge.style.display = "none";
+      }
     }
 
+    const setBtnDisabled = (btn, forceDisabled) => {
+      if (!btn) return;
+      if (forceDisabled) {
+        btn.dataset.forceDisabled = "1";
+        btn.disabled = true;
+      } else {
+        delete btn.dataset.forceDisabled;
+        btn.disabled = btn.dataset.busy === "1";
+      }
+    };
+
     if (op === "stopping") {
-      statusEl.textContent = "正在停止…";
-      statusEl.className = "status-text starting";
-      subEl.textContent = "正在关闭内置浏览器";
-      toggleBtn.disabled = true;
+      setSidebarStatus("正在停止…", "status-text starting", "正在关闭内置浏览器");
+      setBtnDisabled(toggleBtn, true);
+      setBtnDisabled(restartBtn, true);
       return;
     }
-    if (op === "starting" || op === "restarting" || w.state === "starting") {
-      statusEl.textContent = "启动中";
-      statusEl.className = "status-text starting";
-      subEl.textContent = `正在预热浏览器 (${w.uptime_s || 0}s)`;
-      toggleBtn.disabled = false;
-      toggleBtn.textContent = "停止服务";
-      toggleBtn.className = "btn btn-danger btn-full";
-      toggleBtn.dataset.action = "stop";
+    if (op === "restarting") {
+      setSidebarStatus("重启中", "status-text starting", "正在重启内置浏览器…");
+      setBtnDisabled(toggleBtn, false);
+      setBtnDisabled(restartBtn, true);
+      if (toggleBtn) {
+        toggleBtn.textContent = "停止服务";
+        toggleBtn.className = "btn btn-danger btn-full";
+        toggleBtn.dataset.action = "stop";
+      }
       return;
     }
+    if (op === "starting" || w.state === "starting") {
+      setSidebarStatus("启动中", "status-text starting", `正在预热浏览器 (${w.uptime_s || 0}s)`);
+      setBtnDisabled(toggleBtn, false);
+      setBtnDisabled(restartBtn, true);
+      if (toggleBtn) {
+        toggleBtn.textContent = "停止服务";
+        toggleBtn.className = "btn btn-danger btn-full";
+        toggleBtn.dataset.action = "stop";
+      }
+      return;
+    }
+    setBtnDisabled(restartBtn, false);
     if (w.ready) {
-      statusEl.textContent = "运行中";
-      statusEl.className = "status-text ready";
-      subEl.textContent = `标签页 ${w.tabs_open}/${w.tabs_target} · 执行中 ${w.tabs_busy}`;
-      toggleBtn.disabled = false;
-      toggleBtn.textContent = "停止服务";
-      toggleBtn.className = "btn btn-danger btn-full";
-      toggleBtn.dataset.action = "stop";
+      setSidebarStatus(
+        "运行中",
+        "status-text ready",
+        `标签页 ${w.tabs_open}/${w.tabs_target} · 执行中 ${w.tabs_busy}`
+      );
+      setBtnDisabled(toggleBtn, false);
+      if (toggleBtn) {
+        toggleBtn.textContent = "停止服务";
+        toggleBtn.className = "btn btn-danger btn-full";
+        toggleBtn.dataset.action = "stop";
+      }
       return;
     }
     if (w.state === "crashed" || ov.boot_error) {
-      statusEl.textContent = "异常待处理";
-      statusEl.className = "status-text error";
-      subEl.textContent = ov.boot_error || w.last_error || "浏览器未就绪";
-      toggleBtn.disabled = false;
+      setSidebarStatus(
+        "异常待处理",
+        "status-text error",
+        ov.boot_error || w.last_error || "浏览器未就绪"
+      );
+      setBtnDisabled(toggleBtn, false);
+      if (toggleBtn) {
+        toggleBtn.textContent = "启动服务";
+        toggleBtn.className = "btn btn-primary btn-full";
+        toggleBtn.dataset.action = "start";
+      }
+      return;
+    }
+    setSidebarStatus("已停止", "status-text", "浏览器工作服务已关闭");
+    setBtnDisabled(toggleBtn, false);
+    if (toggleBtn) {
       toggleBtn.textContent = "启动服务";
       toggleBtn.className = "btn btn-primary btn-full";
       toggleBtn.dataset.action = "start";
-      return;
     }
-    statusEl.textContent = "已停止";
-    statusEl.className = "status-text";
-    subEl.textContent = "浏览器工作服务已关闭";
-    toggleBtn.disabled = false;
-    toggleBtn.textContent = "启动服务";
-    toggleBtn.className = "btn btn-primary btn-full";
-    toggleBtn.dataset.action = "start";
   }
 
   // ---------------- 1. 日志 ----------------
@@ -289,47 +859,94 @@
     const q = ($("log-search").value || "").trim().toLowerCase();
     if (level !== "ALL" && e.level !== level) return false;
     if (source !== "all" && e.source !== source) return false;
-    if (q && !e.message.toLowerCase().includes(q) && !e.source.includes(q)) return false;
+    if (q && !String(e.message || "").toLowerCase().includes(q) && !String(e.source || "").toLowerCase().includes(q)) {
+      return false;
+    }
     return true;
   }
 
   function appendLogEntries(entries) {
     if (!entries || !entries.length) return;
-    const fresh = entries.filter((e) => e.seq > state.logSeq);
+    const fresh = entries.filter((e) => e.seq > state.lastLogSeq);
     if (!fresh.length) return;
+
     state.allLogs.push(...fresh);
-    let trimmed = false;
-    if (state.allLogs.length > 900) {
-      state.allLogs = state.allLogs.slice(-900);
-      trimmed = true;
+    if (state.allLogs.length > MAX_LOG_ENTRIES) {
+      state.allLogs = state.allLogs.slice(-MAX_LOG_ENTRIES);
     }
-    state.logSeq = fresh[fresh.length - 1].seq;
+    state.lastLogSeq = fresh[fresh.length - 1].seq;
     if (state.activeTab !== "logs") return;
 
     const box = $("log-container");
-    if (hasSelectionInside(box)) return;
+    if (!box || hasSelectionInside(box)) return;
     const matched = fresh.filter(logMatchesFilter);
     if (!matched.length) return;
-    if (trimmed || box.querySelector(".muted")) {
-      renderLogs();
-      return;
+
+    const placeholder = box.querySelector(".muted");
+    if (placeholder) {
+      box.innerHTML = "";
     }
     box.insertAdjacentHTML("beforeend", matched.map(formatLogLine).join(""));
+    while (box.childElementCount > MAX_LOG_ENTRIES) {
+      box.firstElementChild.remove();
+    }
     if ($("log-autoscroll").checked) {
       box.scrollTop = box.scrollHeight;
     }
   }
 
+  function clearLogSseTimer() {
+    if (state.logSseTimer) {
+      clearTimeout(state.logSseTimer);
+      state.logSseTimer = null;
+    }
+  }
+
+  function scheduleLogStreamReconnect() {
+    if (
+      state.logSseTimer ||
+      document.hidden ||
+      state.authBlocked ||
+      state.activeTab !== "logs" ||
+      state.adminToken ||
+      typeof EventSource === "undefined"
+    ) {
+      return;
+    }
+    const delay = SSE_BACKOFF_MS[Math.min(state.logSseBackoffIdx, SSE_BACKOFF_MS.length - 1)];
+    state.logSseBackoffIdx = Math.min(state.logSseBackoffIdx + 1, SSE_BACKOFF_MS.length - 1);
+    state.logSseTimer = setTimeout(() => {
+      state.logSseTimer = null;
+      if (!document.hidden && !state.authBlocked && state.activeTab === "logs") {
+        connectLogStream();
+      }
+    }, delay);
+  }
+
   function connectLogStream() {
-    if (state.logStream || state.adminToken || typeof EventSource === "undefined") return;
+    if (
+      state.logStream ||
+      document.hidden ||
+      state.authBlocked ||
+      state.activeTab !== "logs" ||
+      state.adminToken ||
+      typeof EventSource === "undefined"
+    ) {
+      return;
+    }
+    clearLogSseTimer();
     try {
-      const es = new EventSource(`/api/admin/logs/stream?since_seq=${state.logSeq}`);
+      const es = new EventSource(`/api/admin/logs/stream?since_seq=${state.lastLogSeq}`);
+      es.onopen = () => {
+        state.logSseBackoffIdx = 0;
+      };
       es.onmessage = (ev) => {
+        state.logSseBackoffIdx = 0;
         try {
           const payload = JSON.parse(ev.data);
           if (payload.reset) {
-            state.allLogs = payload.entries || [];
-            state.logSeq = payload.latest_seq || 0;
+            state.allLogs = (payload.entries || []).slice(-MAX_LOG_ENTRIES);
+            state.lastLogSeq = payload.latest_seq || 0;
             if (state.activeTab === "logs") renderLogs();
           } else if (payload.entries && payload.entries.length) {
             appendLogEntries(payload.entries);
@@ -339,15 +956,21 @@
         }
       };
       es.onerror = () => {
-        disconnectLogStream();
+        disconnectLogStream(false);
+        scheduleLogStreamReconnect();
       };
       state.logStream = es;
     } catch {
       state.logStream = null;
+      scheduleLogStreamReconnect();
     }
   }
 
-  function disconnectLogStream() {
+  function disconnectLogStream(resetBackoff = false) {
+    clearLogSseTimer();
+    if (resetBackoff) {
+      state.logSseBackoffIdx = 0;
+    }
     if (state.logStream) {
       try {
         state.logStream.close();
@@ -358,31 +981,51 @@
     }
   }
 
-  async function pollLogs(incremental = true) {
-    try {
-      const since = incremental ? state.logSeq : 0;
-      const res = await api(`/api/admin/logs?since_seq=${since}&limit=500`);
-      const serverReset = Boolean(res.reset) || (incremental && (res.latest_seq || 0) < state.logSeq);
-      if (!incremental || serverReset) {
-        state.allLogs = res.entries || [];
-        state.logSeq = res.latest_seq || 0;
-        if (state.activeTab === "logs") {
-          renderLogs();
-          if (serverReset) disconnectLogStream();
-          connectLogStream();
+  async function pollLogs(incremental = true, { connectAfter = false, force = false } = {}) {
+    if (state.authBlocked) return;
+    if (!force && state.inflight.logs) return state.inflight.logs;
+    const seq = nextSeq("logs");
+    const since = incremental ? state.lastLogSeq : 0;
+
+    const p = api(`/api/admin/logs?since_seq=${since}&limit=500`)
+      .then((res) => {
+        if (!isCurrentSeq("logs", seq)) return;
+        const latestSeq = Number(res.latest_seq || 0);
+        const serverReset = Boolean(res.reset) || (incremental && latestSeq < state.lastLogSeq);
+        if (!incremental || serverReset) {
+          state.allLogs = (res.entries || []).slice(-MAX_LOG_ENTRIES);
+          state.lastLogSeq = latestSeq;
+          if (state.activeTab === "logs") {
+            renderLogs();
+            if (serverReset) disconnectLogStream(true);
+            connectLogStream();
+          }
+        } else {
+          if (res.entries && res.entries.length) {
+            appendLogEntries(res.entries);
+          }
+          state.lastLogSeq = Math.max(state.lastLogSeq, latestSeq);
+          if (connectAfter && state.activeTab === "logs") {
+            connectLogStream();
+          }
         }
-      } else if (res.entries && res.entries.length) {
-        appendLogEntries(res.entries);
-        state.logSeq = Math.max(state.logSeq, res.latest_seq || 0);
-      }
-    } catch {
-      /* ignore transient poll error */
-    }
+      })
+      .catch(() => {
+        if (connectAfter && state.activeTab === "logs" && !state.authBlocked) {
+          scheduleLogStreamReconnect();
+        }
+      })
+      .finally(() => {
+        if (state.inflight.logs === p) delete state.inflight.logs;
+      });
+    state.inflight.logs = p;
+    return p;
   }
 
   function renderLogs() {
     const box = $("log-container");
-    const filtered = state.allLogs.filter(logMatchesFilter);
+    if (!box) return;
+    const filtered = state.allLogs.filter(logMatchesFilter).slice(-MAX_LOG_ENTRIES);
 
     if (!filtered.length) {
       box.innerHTML = `<div class="muted" style="padding:16px 4px;">暂无匹配的日志记录</div>`;
@@ -398,25 +1041,41 @@
 
   // ---------------- 2. 账户 ----------------
 
-  async function loadAccount(includeModels = false) {
-    try {
-      if (includeModels || !state.models.length) {
-        const [accData, modelsData] = await Promise.all([
-          api("/api/admin/account"),
-          api("/api/admin/models"),
-        ]);
-        state.accountData = accData;
-        state.models = modelsData.models || [];
-        state.defaultImageModel = modelsData.default_image_model || "seedream-5.5";
-        renderAccount(accData, false);
-      } else {
-        const accData = await api("/api/admin/account");
-        state.accountData = accData;
-        renderAccount(accData, false);
+  async function loadAccount(includeModels = false, { force = false } = {}) {
+    if (state.authBlocked) return false;
+    if (!force && state.inflight.account) return state.inflight.account;
+    const seq = nextSeq("account");
+
+    const p = (async () => {
+      try {
+        if (includeModels || !state.models.length) {
+          const [accData, modelsData] = await Promise.all([
+            api("/api/admin/account"),
+            api("/api/admin/models"),
+          ]);
+          if (!isCurrentSeq("account", seq)) return true;
+          state.accountData = accData;
+          state.models = modelsData.models || [];
+          state.defaultImageModel = modelsData.default_image_model || "seedream-5.5";
+          renderAccount(accData, false);
+        } else {
+          const accData = await api("/api/admin/account");
+          if (!isCurrentSeq("account", seq)) return true;
+          state.accountData = accData;
+          renderAccount(accData, false);
+        }
+        return true;
+      } catch (err) {
+        if (isCurrentSeq("account", seq) && !err.isAuthError) {
+          toast(`加载账户失败: ${err.message}`, "err");
+        }
+        return false;
+      } finally {
+        if (state.inflight.account === p) delete state.inflight.account;
       }
-    } catch (err) {
-      toast(`加载账户失败: ${err.message}`, "err");
-    }
+    })();
+    state.inflight.account = p;
+    return p;
   }
 
   function renderAccount(data, forceRender = false) {
@@ -429,7 +1088,12 @@
     const tabsTarget = w.tabs_target || (state.overview && state.overview.config && state.overview.config.pages) || 2;
 
     const sig = JSON.stringify({
-      acc, w, enabledCount, filterQ, statusFilter, tabsTarget,
+      acc,
+      w,
+      enabledCount,
+      filterQ,
+      statusFilter,
+      tabsTarget,
       bootErr: state.overview && state.overview.boot_error,
     });
     if (!forceRender && sig === state.lastAccountSig) return;
@@ -479,22 +1143,25 @@
       </td></tr>`;
     } else {
       $("acc-count-title").textContent = "1 个豆包账户";
-      const isReady = Boolean(w.ready && acc.has_sessionid);
       const daysLeft = acc.days_left;
+      const isExpired = Boolean(acc.is_expired || (daysLeft !== undefined && daysLeft !== null && daysLeft <= 0));
+      const isReady = Boolean(w.ready && acc.has_sessionid && !isExpired);
       let badgeHtml = `<span class="badge badge-neutral">未启动</span>`;
-      if (w.state === "starting") {
-        badgeHtml = `<span class="badge badge-warn">预热中</span>`;
-      } else if (daysLeft !== undefined && daysLeft <= 0) {
+      if (isExpired) {
         badgeHtml = `<span class="badge badge-err">Cookie 已过期</span>`;
+      } else if (w.state === "starting") {
+        badgeHtml = `<span class="badge badge-warn">预热中</span>`;
       } else if (isReady) {
-        badgeHtml = `<span class="badge badge-ok">就绪</span>`;
+        badgeHtml = acc.expiring_soon
+          ? `<span class="badge badge-warn">即将过期</span>`
+          : `<span class="badge badge-ok">就绪</span>`;
       } else if (w.state === "crashed") {
         badgeHtml = `<span class="badge badge-err">浏览器异常</span>`;
       }
 
       const srcLabel = acc.source === "import" ? "手动粘贴导入" : "豆包桌面客户端";
       const expText =
-        daysLeft !== undefined
+        daysLeft !== undefined && daysLeft !== null
           ? daysLeft > 0
             ? `有效期剩余 ${daysLeft} 天`
             : `已过期 (${Math.abs(daysLeft)} 天)`
@@ -520,13 +1187,13 @@
           <td style="width:130px;">${badgeHtml}</td>
           <td style="width:130px;">
             <div class="row-actions">
-              <button class="ghost-icon-btn" title="从豆包桌面客户端提取 Cookie" aria-label="从豆包桌面客户端提取 Cookie" onclick="window.__ui.extractSession()">
+              <button class="ghost-icon-btn" type="button" data-action="extract-session" title="从豆包桌面客户端提取 Cookie" aria-label="从豆包桌面客户端提取 Cookie">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               </button>
-              <button class="ghost-icon-btn" title="手动粘贴替换 Cookie" aria-label="手动粘贴替换 Cookie" onclick="window.__ui.openImport()">
+              <button class="ghost-icon-btn" type="button" data-action="open-import" title="手动粘贴替换 Cookie" aria-label="手动粘贴替换 Cookie">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
               </button>
-              <button class="ghost-icon-btn" title="重启内置浏览器" aria-label="重启内置浏览器" onclick="window.__ui.restartWorker()">
+              <button class="ghost-icon-btn" type="button" data-action="restart-worker" title="重启内置浏览器" aria-label="重启内置浏览器">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
             </div>
@@ -551,7 +1218,7 @@
       </td></tr>`;
     } else {
       const filteredSlots = slots.filter((s) => {
-        const slotReady = Boolean(w.ready);
+        const slotReady = Boolean(w.ready && s.has_identity);
         const passSlotStatus =
           statusFilter === "all" ||
           (statusFilter === "ready" && slotReady) ||
@@ -563,7 +1230,9 @@
           s.has_identity ? "已捕获身份" : "待捕获",
           s.busy ? `执行中 ${s.task_id || ""} ${s.model || ""} ${s.mode || ""}` : "空闲就绪",
           s.work_mode ? "工作模式 work" : "普通模式",
-        ].join(" ").toLowerCase();
+        ]
+          .join(" ")
+          .toLowerCase();
         return hay.includes(filterQ) || (slotReady && "就绪".includes(filterQ));
       });
       if (!filteredSlots.length) {
@@ -608,34 +1277,10 @@
     return (ov && ov.listen && ov.listen.base_url) || window.location.origin.replace(/\/$/, "");
   }
 
-  function renderAccess() {
-    const ov = state.overview;
-    if (!ov) return;
+  function buildAccessSnippets(ov, keyValue) {
     const base = resolvePublicOrigin(ov);
     const v1 = `${base}/v1`;
-    const apiKey = (ov.config && ov.config.api_key) || "";
-    const keyShown = apiKey
-      ? (state.revealApiKey ? apiKey : maskSecret(apiKey))
-      : "sk-doubao-local";
-
-    $("acc-v1-url").textContent = v1;
-    $("acc-img-url").textContent = `${base}/v1/images/generations`;
-    const revealRow = $("acc-key-reveal-row");
-    if (apiKey) {
-      $("acc-key-status").textContent = "已启用密钥校验";
-      $("acc-key-status").style.color = "var(--success)";
-      $("acc-key-hint").textContent = `客户端必须填写已配置的 API Key（长度 ${apiKey.length} 位）`;
-      if (revealRow) revealRow.style.display = "flex";
-      const toggleBtn = $("btn-toggle-key-mask");
-      if (toggleBtn) toggleBtn.textContent = state.revealApiKey ? "隐藏密钥" : "显示完整密钥";
-    } else {
-      $("acc-key-status").textContent = "免密模式（仅本机推荐）";
-      $("acc-key-status").style.color = "var(--text)";
-      $("acc-key-hint").textContent = "客户端随便填任意非空字符串（如 sk-doubao）即可通过";
-      if (revealRow) revealRow.style.display = "none";
-    }
-
-    const disabledSet = new Set((ov.config && ov.config.disabled_models) || []);
+    const disabledSet = getDisabledModelSet();
     const allImgCatalog = [
       ["seedream-5.5", "最新 Seedream 5.5，走每日免费额度"],
       ["seedream-5.0-pro", "Seedream 5.0 Pro 高画质版"],
@@ -645,9 +1290,9 @@
       ["work", "工作模式智能体生图，消耗账号积分，不受每日免费次数限制"],
     ];
     const enabledImgList = allImgCatalog.filter(([id]) => !disabledSet.has(id));
-    const enabledImgLines = enabledImgList
-      .map(([id, desc]) => `  - ${id.padEnd(18, " ")}（${desc}）`)
-      .join("\n") || "  - （所有生图模型均已停用，请在“模型目录”启用）";
+    const enabledImgLines =
+      enabledImgList.map(([id, desc]) => `  - ${id.padEnd(18, " ")}（${desc}）`).join("\n") ||
+      "  - （所有生图模型均已停用，请在“模型目录”启用）";
 
     const enabledChatLines = [
       ["doubao", "支持流式输出 stream=true"],
@@ -658,17 +1303,17 @@
       .map(([id, desc]) => `  - ${id.padEnd(18, " ")}（${desc}）`)
       .join("\n") || "  - （所有对话模型均已停用，请在“模型目录”启用）";
 
-    const defImg = (ov.config && ov.config.default_image_model) || "seedream-5.5";
+    const defImg = (ov.config && ov.config.default_image_model) || state.defaultImageModel || "seedream-5.5";
     const sampleImgModel = !disabledSet.has(defImg)
       ? defImg
-      : ((enabledImgList[0] && enabledImgList[0][0]) || "seedream-5.5");
+      : (enabledImgList[0] && enabledImgList[0][0]) || "seedream-5.5";
 
-    const snippets = {
+    return {
       client: `【Cherry Studio / NextChat / SillyTavern / OpenAI 兼容客户端】
 
 API 类型 / 提供商 : OpenAI 兼容 (OpenAI Compatible)
 API 地址 (Base URL): ${v1}
-API 密钥 (API Key) : ${keyShown}
+API 密钥 (API Key) : ${keyValue}
 
 当前已启用的常用生图模型 ID:
 ${enabledImgLines}
@@ -678,7 +1323,7 @@ ${enabledChatLines}`,
 
       "curl-img": `curl -X POST "${v1}/images/generations" \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${keyShown}" \\
+  -H "Authorization: Bearer ${keyValue}" \\
   -d '{
     "model": "${sampleImgModel}",
     "prompt": "一只戴着飞行员护目镜的柴犬坐在复古摩托跨斗里，日落海滨公路，写实摄影",
@@ -689,7 +1334,7 @@ ${enabledChatLines}`,
 
       "curl-work": `curl -X POST "${v1}/images/generations" \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${keyShown}" \\
+  -H "Authorization: Bearer ${keyValue}" \\
   -d '{
     "model": "work",
     "reasoning_effort": "low",
@@ -702,7 +1347,7 @@ import base64
 
 client = OpenAI(
     base_url="${v1}",
-    api_key="${keyShown}",
+    api_key="${keyValue}",
 )
 
 # 1. 指定模型与 16:9 比例生图
@@ -724,32 +1369,90 @@ stream = client.chat.completions.create(
 for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)`,
     };
+  }
 
+  function renderAccess() {
+    const ov = state.overview;
+    if (!ov) return;
+    const base = resolvePublicOrigin(ov);
+    const v1 = `${base}/v1`;
+    const hasKey = hasConfiguredApiKey();
+    const maskedKey = getMaskedApiKey() || "****";
+    const keyShown = hasKey
+      ? state.revealApiKey && state.fullApiKey
+        ? state.fullApiKey
+        : maskedKey
+      : "sk-doubao-local";
+
+    $("acc-v1-url").textContent = v1;
+    $("acc-img-url").textContent = `${base}/v1/images/generations`;
+    const revealRow = $("acc-key-reveal-row");
+    if (hasKey) {
+      $("acc-key-status").textContent = "已启用密钥校验";
+      $("acc-key-status").style.color = "var(--success)";
+      const lenHint = state.fullApiKey ? `（长度 ${state.fullApiKey.length} 位）` : `（${maskedKey}）`;
+      $("acc-key-hint").textContent = `客户端必须填写已配置的 API Key ${lenHint}`;
+      if (revealRow) revealRow.style.display = "flex";
+      const toggleBtn = $("btn-toggle-key-mask");
+      if (toggleBtn) toggleBtn.textContent = state.revealApiKey ? "隐藏密钥" : "显示完整密钥";
+    } else {
+      $("acc-key-status").textContent = "免密模式（仅本机推荐）";
+      $("acc-key-status").style.color = "var(--text)";
+      $("acc-key-hint").textContent = "客户端随便填任意非空字符串（如 sk-doubao）即可通过";
+      if (revealRow) revealRow.style.display = "none";
+    }
+
+    const snippets = buildAccessSnippets(ov, keyShown);
     $("snippet-box").textContent = snippets[state.activeSnippet] || snippets.client;
   }
 
   // ---------------- 4. 模型目录 ----------------
 
-  async function loadModels() {
-    try {
-      const res = await api("/api/admin/models");
-      state.models = res.models || [];
-      state.defaultImageModel = res.default_image_model;
-      renderModels();
-      syncModelDropdowns();
-    } catch (err) {
-      toast(`加载模型目录失败: ${err.message}`, "err");
+  function getDisabledModelSet() {
+    if (state.models && state.models.length > 0) {
+      return new Set(state.models.filter((m) => !m.enabled).map((m) => m.id));
     }
+    return new Set(
+      (state.overview && state.overview.config && state.overview.config.disabled_models) || []
+    );
+  }
+
+  async function loadModels({ force = false } = {}) {
+    if (state.authBlocked) return false;
+    if (!force && state.inflight.models) return state.inflight.models;
+    const seq = nextSeq("models");
+
+    const p = api("/api/admin/models")
+      .then((res) => {
+        if (!isCurrentSeq("models", seq)) return true;
+        state.models = res.models || [];
+        state.defaultImageModel = res.default_image_model || state.defaultImageModel;
+        if (state.overview && state.overview.config) {
+          state.overview.config.disabled_models = state.models
+            .filter((m) => !m.enabled)
+            .map((m) => m.id);
+          state.overview.config.default_image_model = state.defaultImageModel;
+        }
+        renderModels();
+        syncModelDropdowns();
+        if (state.activeTab === "access") renderAccess();
+        return true;
+      })
+      .catch((err) => {
+        if (isCurrentSeq("models", seq) && !err.isAuthError) {
+          toast(`加载模型目录失败: ${err.message}`, "err");
+        }
+        return false;
+      })
+      .finally(() => {
+        if (state.inflight.models === p) delete state.inflight.models;
+      });
+    state.inflight.models = p;
+    return p;
   }
 
   function syncModelDropdowns() {
-    const disabledSet = new Set(
-      (state.models || []).filter((m) => !m.enabled).map((m) => m.id)
-    );
-    const cfgSet = new Set(
-      (state.overview && state.overview.config && state.overview.config.disabled_models) || []
-    );
-    for (const id of cfgSet) disabledSet.add(id);
+    const disabledSet = getDisabledModelSet();
 
     for (const selectId of ["pg-img-model", "cfg-def-model", "pg-chat-model"]) {
       const sel = $(selectId);
@@ -759,9 +1462,7 @@ for chunk in stream:
         if (!opt.dataset.baseLabel) opt.dataset.baseLabel = opt.textContent;
         const isDisabled = disabledSet.has(opt.value);
         opt.disabled = isDisabled && (selectId !== "cfg-def-model" || sel.value !== opt.value);
-        opt.textContent = isDisabled
-          ? `${opt.dataset.baseLabel}（已停用）`
-          : opt.dataset.baseLabel;
+        opt.textContent = isDisabled ? `${opt.dataset.baseLabel}（已停用）` : opt.dataset.baseLabel;
         if (!isDisabled && !firstEnabled) firstEnabled = opt.value;
       });
       if ((selectId === "pg-img-model" || selectId === "pg-chat-model") && disabledSet.has(sel.value) && firstEnabled) {
@@ -800,7 +1501,7 @@ for chunk in stream:
       banner.style.display = "block";
       banner.innerHTML = `<div class="banner banner-warn" style="margin:0;padding:8px 11px;font-size:12px;">
         <span>当前服务配置已开启全局比例覆盖：<b>${esc(forceRatio)}</b>（此处已自动锁定该比例）</span>
-        <button class="btn btn-sm" type="button" onclick="window.__ui.gotoTab('config')">去修改</button>
+        <button class="btn btn-sm" type="button" data-action="goto-tab" data-tab="config">去修改</button>
       </div>`;
     } else {
       banner.style.display = "none";
@@ -812,6 +1513,7 @@ for chunk in stream:
     const q = ($("models-search").value || "").trim().toLowerCase();
     const kind = $("models-kind").value;
     const tbody = $("models-tbody");
+    if (!tbody) return;
 
     const list = state.models.filter((m) => {
       if (kind !== "all" && m.kind !== kind) return false;
@@ -833,16 +1535,20 @@ for chunk in stream:
 
     tbody.innerHTML = list
       .map((m) => {
-        const aliases = (m.aliases || []).length
-          ? `别名: ${(m.aliases || []).join(", ")}`
-          : m.description;
-        const defTag = m.is_default
-          ? `<span class="badge badge-ok" style="margin-left:6px;">默认生图</span>`
-          : "";
+        const aliases = (m.aliases || []).length ? `别名: ${(m.aliases || []).join(", ")}` : m.description;
+        const defTag = m.is_default ? `<span class="badge badge-ok" style="margin-left:6px;">默认生图</span>` : "";
         const setDefBtn =
           (m.kind === "image" || m.kind === "work") && !m.is_default && m.enabled
-            ? `<button class="btn btn-sm" onclick="window.__ui.setDefaultModel('${esc(m.id)}')">设为默认</button>`
+            ? `<button class="btn btn-sm" type="button" data-action="set-default-model" data-model-id="${esc(m.id)}">设为默认</button>`
             : "";
+        const isLockedDefault = Boolean(m.is_default && m.enabled);
+        const isToggling = state.togglingModels.has(m.id);
+        const switchDisabled = isLockedDefault || isToggling;
+        const switchTitle = isLockedDefault
+          ? "当前默认生图模型不可直接停用，请先将其他模型设为默认"
+          : isToggling
+            ? "正在更新模型状态…"
+            : "启用或停用该模型";
         return `<tr>
           <td>
             <div class="row-title mono">${esc(m.id)}${defTag}</div>
@@ -854,8 +1560,8 @@ for chunk in stream:
           <td>
             <div class="row-actions" style="gap:10px;">
               ${setDefBtn}
-              <label class="switch" title="启用或停用该模型">
-                <input type="checkbox" aria-label="启用或停用 ${esc(m.id)}" ${m.enabled ? "checked" : ""} onchange="window.__ui.toggleModel('${esc(m.id)}', this.checked)" />
+              <label class="switch" title="${esc(switchTitle)}">
+                <input type="checkbox" data-action="toggle-model" data-model-id="${esc(m.id)}" aria-label="启用或停用 ${esc(m.id)}" ${m.enabled ? "checked" : ""} ${switchDisabled ? "disabled" : ""} />
                 <span class="slider"></span>
               </label>
             </div>
@@ -867,13 +1573,28 @@ for chunk in stream:
 
   // ---------------- 5. 冷却与请求 ----------------
 
-  async function loadRequests() {
-    try {
-      const data = await api("/api/admin/requests");
-      renderRequests(data);
-    } catch (err) {
-      toast(`读取请求状态失败: ${err.message}`, "err");
-    }
+  async function loadRequests({ force = false } = {}) {
+    if (state.authBlocked) return false;
+    if (!force && state.inflight.requests) return state.inflight.requests;
+    const seq = nextSeq("requests");
+
+    const p = api("/api/admin/requests?limit=150&summary=1")
+      .then((data) => {
+        if (!isCurrentSeq("requests", seq)) return true;
+        renderRequests(data);
+        return true;
+      })
+      .catch((err) => {
+        if (isCurrentSeq("requests", seq) && !err.isAuthError) {
+          toast(`读取请求状态失败: ${err.message}`, "err");
+        }
+        return false;
+      })
+      .finally(() => {
+        if (state.inflight.requests === p) delete state.inflight.requests;
+      });
+    state.inflight.requests = p;
+    return p;
   }
 
   function renderRequests(data) {
@@ -883,40 +1604,61 @@ for chunk in stream:
     const active = data.active || [];
     const recent = data.recent || [];
 
+    // Update Cooldown banner without tearing down DOM when mode/reason unchanged.
     const cdWrap = $("cooldown-card-wrap");
-    if (cd.active) {
-      cdWrap.innerHTML = `<div class="banner banner-warn">
-        <div>
-          <b>⚠️ 风控冷却保护已开启（剩余 ${Math.ceil(cd.remaining_s)} 秒）</b>
-          <div style="font-size:12px;margin-top:2px;">触发原因：${esc(cd.reason || "豆包上游限流 / 滑块校验")}</div>
-        </div>
-        <button class="btn btn-sm" onclick="window.__ui.clearCooldown()">立即解除冷却</button>
-      </div>`;
-    } else {
-      cdWrap.innerHTML = `<div class="banner banner-ok">
-        <span>✓ 当前无风控冷却限制，接口正常放行所有请求</span>
-      </div>`;
+    if (cdWrap) {
+      if (cd.active) {
+        const reason = cd.reason || "豆包上游限流 / 滑块校验";
+        const remainSec = String(Math.ceil(cd.remaining_s || 0));
+        if (state.cooldownBannerMode === "active" && state.cooldownBannerReason === reason) {
+          const secEl = $("cd-remaining-sec");
+          if (secEl) secEl.textContent = remainSec;
+        } else {
+          state.cooldownBannerMode = "active";
+          state.cooldownBannerReason = reason;
+          cdWrap.innerHTML = `<div class="banner banner-warn">
+            <div>
+              <b>⚠️ 风控冷却保护已开启（剩余 <span id="cd-remaining-sec">${esc(remainSec)}</span> 秒）</b>
+              <div style="font-size:12px;margin-top:2px;">触发原因：${esc(reason)}</div>
+            </div>
+            <button class="btn btn-sm" type="button" data-action="clear-cooldown">立即解除冷却</button>
+          </div>`;
+        }
+      } else if (state.cooldownBannerMode !== "ok") {
+        state.cooldownBannerMode = "ok";
+        state.cooldownBannerReason = "";
+        cdWrap.innerHTML = `<div class="banner banner-ok">
+          <span>✓ 当前无风控冷却限制，接口正常放行所有请求</span>
+        </div>`;
+      }
     }
 
+    // Update Free Quota banner only when its state changes.
     const qWrap = $("quota-card-wrap");
     if (qWrap) {
-      if (fq.exhausted) {
-        const action = (state.overview && state.overview.config && state.overview.config.free_quota_exhausted_action) || "fail_fast";
-        const actionDesc =
-          action === "fallback_work"
-            ? "当前策略：自动切换至 work 积分模式"
-            : action === "fail_fast"
-              ? "当前策略：快速拦截返回 429（不重复请求上游）"
-              : "当前策略：继续试探上游";
-        qWrap.innerHTML = `<div class="banner banner-warn">
-          <div>
-            <b>🎨 今日免费生图额度已用尽（${esc(fq.date)}，次日 00:00 自动重置）</b>
-            <div style="font-size:12px;margin-top:2px;">${esc(actionDesc)}${fq.reason ? " · " + esc(fq.reason) : ""}</div>
-          </div>
-          <button class="btn btn-sm" onclick="window.__ui.clearFreeQuota()">清除耗尽标记</button>
-        </div>`;
-      } else {
-        qWrap.innerHTML = "";
+      const action =
+        (state.overview && state.overview.config && state.overview.config.free_quota_exhausted_action) ||
+        "fail_fast";
+      const quotaSig = fq.exhausted ? `exhausted|${fq.date || ""}|${action}|${fq.reason || ""}` : "ok";
+      if (quotaSig !== state.quotaBannerSig) {
+        state.quotaBannerSig = quotaSig;
+        if (fq.exhausted) {
+          const actionDesc =
+            action === "fallback_work"
+              ? "当前策略：自动切换至 work 积分模式"
+              : action === "fail_fast"
+                ? "当前策略：快速拦截返回 429（不重复请求上游）"
+                : "当前策略：继续试探上游";
+          qWrap.innerHTML = `<div class="banner banner-warn">
+            <div>
+              <b>🎨 今日免费生图额度已用尽（${esc(fq.date)}，次日 00:00 自动重置）</b>
+              <div style="font-size:12px;margin-top:2px;">${esc(actionDesc)}${fq.reason ? " · " + esc(fq.reason) : ""}</div>
+            </div>
+            <button class="btn btn-sm" type="button" data-action="clear-free-quota">清除耗尽标记</button>
+          </div>`;
+        } else {
+          qWrap.innerHTML = "";
+        }
       }
     }
 
@@ -930,7 +1672,6 @@ for chunk in stream:
     const activeBody = $("active-req-tbody");
     const recentBody = $("recent-req-tbody");
 
-    // Preserve active text selection while still keeping KPIs fresh.
     const reqSig = JSON.stringify({ active, recent });
     if (reqSig === state.lastRequestsSig) return;
     if (hasSelectionInside(activeBody) || hasSelectionInside(recentBody)) return;
@@ -952,9 +1693,15 @@ for chunk in stream:
         .join("");
     }
 
+    const prevCache = state.recentById;
     state.recentById = {};
     recent.forEach((r) => {
-      state.recentById[r.id] = r;
+      const prev = prevCache[r.id];
+      if (prev && r.prompt_full === undefined && prev.prompt_full !== undefined) {
+        state.recentById[r.id] = { ...r, prompt_full: prev.prompt_full, error_full: prev.error_full };
+      } else {
+        state.recentById[r.id] = r;
+      }
     });
 
     if (!recent.length) {
@@ -982,7 +1729,7 @@ for chunk in stream:
           const errLine = r.error
             ? `<div class="summary-line summary-err">[错误] ${esc(r.error)}</div>`
             : "";
-          return `<tr class="clickable-row" onclick="window.__ui.openReqDetail('${esc(r.id)}')">
+          return `<tr class="clickable-row" data-action="open-req-detail" data-req-id="${esc(r.id)}">
             <td class="nowrap">
               <div class="mono" style="font-size:12px;">${esc((r.finished_time || "").slice(5))}</div>
               <div class="row-sub mono">#${esc(r.id)}</div>
@@ -1001,15 +1748,119 @@ for chunk in stream:
     }
   }
 
+  function renderReqDetailContent(r, loading = false, loadErr = "") {
+    state.detailPromptText = r.prompt_full ?? r.prompt_preview ?? "";
+    $("req-detail-title").textContent = `请求详情 #${r.id}`;
+    const metaItems = [
+      `模型：${r.model || "-"}（${r.kind || "-"}）`,
+      `比例：${r.ratio || "auto"}`,
+      `通道：${r.transport || "-"}`,
+      `状态：${r.status} (HTTP ${r.http_status})`,
+      `耗时：${r.duration_s}s`,
+      `时间：${r.started_time || "-"} → ${r.finished_time || "-"}`,
+    ];
+    const errFull = r.error_full ?? r.error ?? "";
+    const statusNote = loading
+      ? `<div class="muted" style="font-size:12px;">正在加载完整提示词与报错详情…</div>`
+      : loadErr
+        ? `<div class="muted" style="font-size:12px;">完整详情不可用（${esc(loadErr)}），当前展示摘要内容</div>`
+        : "";
+    $("req-detail-body").innerHTML = `
+      <div class="meta-chips mono">${metaItems.map((m) => `<span class="meta-chip">${esc(m)}</span>`).join("")}</div>
+      ${statusNote}
+      <div>
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:5px;">原始提示词</div>
+        <pre class="detail-pre">${esc(state.detailPromptText || "(空)")}</pre>
+      </div>
+      ${errFull ? `<div>
+        <div style="font-size:12.5px;font-weight:600;color:var(--danger);margin-bottom:5px;">错误信息</div>
+        <pre class="detail-pre" style="border-color:var(--danger-border);">${esc(errFull)}</pre>
+      </div>` : ""}
+    `;
+  }
+
+  async function openReqDetail(reqId) {
+    const sel = window.getSelection ? window.getSelection().toString() : "";
+    if (sel) return;
+    const r = state.recentById[reqId];
+    if (!r) return;
+
+    const seq = nextSeq("reqDetail");
+    const hasFullPrompt = r.prompt_full !== undefined;
+    const hasFullError = !r.error || r.error_full !== undefined;
+
+    if (hasFullPrompt && hasFullError) {
+      renderReqDetailContent(r, false);
+      openModal("modal-req-detail", "btn-req-detail-ok");
+      return;
+    }
+
+    renderReqDetailContent(r, true);
+    openModal("modal-req-detail", "btn-req-detail-ok");
+
+    try {
+      const detail = await api(`/api/admin/requests/${encodeURIComponent(reqId)}`);
+      if (!isCurrentSeq("reqDetail", seq)) return;
+      const merged = { ...r, ...(detail && detail.request ? detail.request : detail) };
+      state.recentById[reqId] = merged;
+      if ($("modal-req-detail").classList.contains("open")) {
+        renderReqDetailContent(merged, false);
+      }
+    } catch (err) {
+      if (!isCurrentSeq("reqDetail", seq)) return;
+      if ($("modal-req-detail").classList.contains("open")) {
+        renderReqDetailContent(r, false, err.message);
+      }
+    }
+  }
+
   // ---------------- 6. 用量 ----------------
 
-  async function loadUsage() {
-    try {
-      const data = await api("/api/admin/usage?days=14");
-      renderUsage(data);
-    } catch (err) {
-      toast(`加载用量统计失败: ${err.message}`, "err");
+  async function loadUsage({ force = false } = {}) {
+    if (state.authBlocked) return false;
+    if (!force && state.inflight.usage) return state.inflight.usage;
+    const seq = nextSeq("usage");
+
+    const p = api("/api/admin/usage?days=14")
+      .then((data) => {
+        if (!isCurrentSeq("usage", seq)) return true;
+        renderUsage(data);
+        return true;
+      })
+      .catch((err) => {
+        if (isCurrentSeq("usage", seq) && !err.isAuthError) {
+          toast(`加载用量统计失败: ${err.message}`, "err");
+        }
+        return false;
+      })
+      .finally(() => {
+        if (state.inflight.usage === p) delete state.inflight.usage;
+      });
+    state.inflight.usage = p;
+    return p;
+  }
+
+  function computeStackedBarHeights(hTotal, counts) {
+    const heights = [0, 0, 0, 0];
+    const total = counts.reduce((sum, n) => sum + n, 0);
+    if (hTotal <= 0 || total <= 0) return heights;
+
+    let lastPositiveIdx = -1;
+    for (let i = 0; i < counts.length; i++) {
+      if (counts[i] > 0) lastPositiveIdx = i;
     }
+    let used = 0;
+    for (let i = 0; i < counts.length; i++) {
+      if (counts[i] <= 0) continue;
+      if (i === lastPositiveIdx) {
+        heights[i] = Math.max(0, hTotal - used);
+      } else {
+        const h = Math.min(hTotal - used, Math.round((counts[i] / total) * hTotal));
+        heights[i] = h;
+        used += h;
+      }
+    }
+    return heights;
   }
 
   function renderUsage(u) {
@@ -1024,20 +1875,35 @@ for chunk in stream:
     $("u-rate").textContent = `${u.success_rate ?? 100}%`;
     $("u-latency").textContent = `平均响应耗时 ${u.avg_latency_s || 0} 秒`;
 
-    // Chart
+    // Stacked bar chart unified by request counts (fallback to image counts for legacy days)
     const series = u.daily_series || [];
     const maxVal = Math.max(1, ...series.map((d) => d.requests || 0));
     $("usage-chart").innerHTML = series
       .map((d) => {
-        const hTotal = Math.round(((d.requests || 0) / maxVal) * 120);
-        const totalParts = Math.max(1, (d.free_images || 0) + (d.work_images || 0) + (d.chat_turns || 0) + (d.errors || 0));
-        const hFree = Math.round(((d.free_images || 0) / totalParts) * hTotal);
-        const hWork = Math.round(((d.work_images || 0) / totalParts) * hTotal);
-        const hChat = Math.round(((d.chat_turns || 0) / totalParts) * hTotal);
-        const hErr = Math.round(((d.errors || 0) / totalParts) * hTotal);
-        const tip = `${d.date}\n总请求: ${d.requests}\n免费生图: ${d.free_images}\n积分生图: ${d.work_images}\n对话: ${d.chat_turns}\n失败: ${d.errors}`;
+        const reqs = d.requests || 0;
+        const hTotal = reqs > 0 ? Math.max(4, Math.round((reqs / maxVal) * 120)) : 0;
+        const hasReqBreakdown =
+          (typeof d.free_req === "number" || typeof d.work_req === "number") &&
+          ((d.free_req || 0) + (d.work_req || 0) > 0 || ((d.free_images || 0) === 0 && (d.work_images || 0) === 0));
+        const freeCount = hasReqBreakdown ? (d.free_req || 0) : (d.free_images || 0);
+        const workCount = hasReqBreakdown ? (d.work_req || 0) : (d.work_images || 0);
+        const chatCount = d.chat_turns || 0;
+        const errCount = d.errors || 0;
+        const [hFree, hWork, hChat, hErr] = computeStackedBarHeights(hTotal, [
+          freeCount,
+          workCount,
+          chatCount,
+          errCount,
+        ]);
+        const freeTip = hasReqBreakdown
+          ? `免费生图: ${freeCount} 次 (${d.free_images || 0} 张)`
+          : `免费生图: ${d.free_images || 0} 张`;
+        const workTip = hasReqBreakdown
+          ? `积分生图: ${workCount} 次 (${d.work_images || 0} 张)`
+          : `积分生图: ${d.work_images || 0} 张`;
+        const tip = `${d.date}\n总请求: ${reqs}\n${freeTip}\n${workTip}\n对话: ${chatCount}\n失败: ${errCount}`;
         return `<div class="chart-col" title="${esc(tip)}">
-          <div class="chart-count">${d.requests ? d.requests : ""}</div>
+          <div class="chart-count">${reqs ? reqs : ""}</div>
           <div class="chart-bar-stack" style="height:${Math.max(3, hTotal)}px;">
             <div class="bar-seg-free" style="height:${hFree}px;"></div>
             <div class="bar-seg-work" style="height:${hWork}px;"></div>
@@ -1071,91 +1937,213 @@ for chunk in stream:
 
   // ---------------- 7. 服务配置 ----------------
 
-  async function loadConfigForm() {
-    try {
-      const res = await api("/api/admin/config");
-      const c = res.config || {};
-      const listen = res.listen || {};
-      $("cfg-host").value = c.host ?? "127.0.0.1";
-      $("cfg-port").value = c.port ?? 2077;
-      const portNote = $("cfg-port-runtime-note");
-      if (portNote) {
-        if (listen.port && Number(listen.port) !== Number(c.port)) {
-          portNote.style.display = "inline-flex";
-          portNote.textContent = `当前实际运行端口 ${listen.port}`;
-        } else {
-          portNote.style.display = "none";
-        }
+  function setConfigDirty(dirty) {
+    state.configDirty = Boolean(dirty);
+    const badge = $("cfg-dirty-badge");
+    if (badge) badge.style.display = state.configDirty ? "inline-flex" : "none";
+  }
+
+  function updateAdminPwdFieldState() {
+    const wrap = $("cfg-current-admin-pwd-wrap");
+    const newPwdVal = ($("cfg-admin-pwd") && $("cfg-admin-pwd").value.trim()) || "";
+    const needOldPwd = Boolean(state.adminPasswordSet && (state.clearAdminPassword || newPwdVal));
+    if (wrap) {
+      wrap.style.display = needOldPwd ? "block" : "none";
+      if (!needOldPwd && $("cfg-current-admin-pwd")) {
+        $("cfg-current-admin-pwd").value = "";
       }
-      $("cfg-apikey").value = c.api_key ?? "";
-      state.adminPasswordSet = Boolean(c.admin_password_set);
-      state.clearAdminPassword = false;
-      const pwdInput = $("cfg-admin-pwd");
-      const pwdBadge = $("cfg-admin-pwd-badge");
-      const clearPwdBtn = $("btn-clear-admin-pwd");
-      if (pwdInput) {
-        pwdInput.value = "";
-        pwdInput.placeholder = state.adminPasswordSet
-          ? "已设置管理密码（留空表示保持不变）"
-          : "留空则管理界面仅限本机访问";
-      }
-      if (pwdBadge) pwdBadge.style.display = state.adminPasswordSet ? "inline-flex" : "none";
-      if (clearPwdBtn) {
-        clearPwdBtn.style.display = state.adminPasswordSet ? "inline-flex" : "none";
-        clearPwdBtn.textContent = "清除密码";
-      }
-      $("cfg-pages").value = c.pages ?? 2;
-      $("cfg-transport").value = c.transport ?? "auto";
-      $("cfg-headless").checked = Boolean(c.headless);
-      $("cfg-autorestart").checked = Boolean(c.auto_restart);
-      $("cfg-reuse-conv").checked = Boolean(c.reuse_conversation);
-      $("cfg-reuse-max-turns").value = c.reuse_max_turns ?? 20;
-      $("cfg-inject-guard").checked = c.inject_single_image_guard !== false;
-      $("cfg-retry-transient").checked = c.retry_transient_errors !== false;
-      $("cfg-keepalive-ws").checked = Boolean(c.keepalive_whitespace);
-      $("cfg-def-model").value = c.default_image_model ?? "seedream-5.5";
-      $("cfg-force-ratio").value = c.force_image_ratio ?? "";
-      $("cfg-quota-action").value = c.free_quota_exhausted_action ?? "fail_fast";
-      $("cfg-effort").value = c.default_reasoning_effort ?? "low";
-      $("cfg-img-timeout").value = c.image_timeout ?? 240;
-      $("cfg-chat-timeout").value = c.chat_timeout ?? 240;
-      $("cfg-cooldown").value = c.cooldown_seconds ?? 120;
-      $("cfg-credit-unit").value = c.work_credit_per_image ?? 12.71;
-      syncModelDropdowns();
-    } catch (err) {
-      toast(`读取配置失败: ${err.message}`, "err");
     }
   }
 
+  function renderConfigRestartBanner(explicitFlags = null) {
+    const banner = $("cfg-banner");
+    if (!banner) return;
+    const ov = state.overview || {};
+    const needsApp = explicitFlags
+      ? Boolean(explicitFlags.needs_app_restart || ov.pending_app_restart)
+      : Boolean(ov.pending_app_restart);
+    const needsWorker = explicitFlags
+      ? Boolean(explicitFlags.needs_worker_restart || ov.pending_worker_restart)
+      : Boolean(ov.pending_worker_restart);
+    const sig = `${needsApp}|${needsWorker}`;
+    if (sig === state.cfgBannerSig) return;
+    state.cfgBannerSig = sig;
+    if (needsApp) {
+      banner.innerHTML = `<div class="banner banner-warn"><span>你修改了监听地址或端口，关闭并重新打开本软件后生效。</span></div>`;
+    } else if (needsWorker) {
+      banner.innerHTML = `<div class="banner banner-warn">
+        <span>你修改了标签页并发数或浏览器窗口显示开关，重启内置浏览器后立即生效。</span>
+        <button class="btn btn-sm btn-primary" type="button" data-action="restart-worker">立即重启浏览器</button>
+      </div>`;
+    } else {
+      banner.innerHTML = "";
+    }
+  }
+
+  async function loadConfigForm({ force = false, notifySuccess = false } = {}) {
+    if (state.authBlocked) return false;
+    if (!force && state.inflight.config) return state.inflight.config;
+    const seq = nextSeq("config");
+
+    const p = api("/api/admin/config")
+      .then((res) => {
+        if (!isCurrentSeq("config", seq)) return true;
+        const c = res.config || {};
+        const listen = res.listen || {};
+        state.fullApiKey = c.api_key ?? "";
+        state.fullApiKeyLoaded = true;
+
+        $("cfg-host").value = c.host ?? "127.0.0.1";
+        $("cfg-port").value = c.port ?? 2077;
+        const portNote = $("cfg-port-runtime-note");
+        if (portNote) {
+          if (listen.port && Number(listen.port) !== Number(c.port)) {
+            portNote.style.display = "inline-flex";
+            portNote.textContent = `当前实际运行端口 ${listen.port}`;
+          } else {
+            portNote.style.display = "none";
+          }
+        }
+        $("cfg-apikey").value = c.api_key ?? "";
+        $("cfg-apikey").type = "password";
+        const toggleKeyBtn = $("btn-cfg-toggle-apikey");
+        if (toggleKeyBtn) toggleKeyBtn.textContent = "显示";
+
+        state.adminPasswordSet = Boolean(c.admin_password_set);
+        state.clearAdminPassword = false;
+        const pwdInput = $("cfg-admin-pwd");
+        const curPwdInput = $("cfg-current-admin-pwd");
+        const pwdBadge = $("cfg-admin-pwd-badge");
+        const clearPwdBtn = $("btn-clear-admin-pwd");
+        if (pwdInput) {
+          pwdInput.value = "";
+          pwdInput.placeholder = state.adminPasswordSet
+            ? "已设置管理密码（留空表示保持不变）"
+            : "留空则管理界面仅限本机访问";
+        }
+        if (curPwdInput) curPwdInput.value = "";
+        if (pwdBadge) pwdBadge.style.display = state.adminPasswordSet ? "inline-flex" : "none";
+        if (clearPwdBtn) {
+          clearPwdBtn.style.display = state.adminPasswordSet ? "inline-flex" : "none";
+          clearPwdBtn.textContent = "清除密码";
+        }
+        updateAdminPwdFieldState();
+
+        $("cfg-pages").value = c.pages ?? 2;
+        $("cfg-transport").value = c.transport ?? "auto";
+        $("cfg-headless").checked = Boolean(c.headless);
+        $("cfg-autorestart").checked = Boolean(c.auto_restart);
+        $("cfg-reuse-conv").checked = Boolean(c.reuse_conversation);
+        $("cfg-reuse-max-turns").value = c.reuse_max_turns ?? 20;
+        $("cfg-inject-guard").checked = c.inject_single_image_guard !== false;
+        $("cfg-retry-transient").checked = c.retry_transient_errors !== false;
+        $("cfg-keepalive-ws").checked = Boolean(c.keepalive_whitespace);
+        $("cfg-def-model").value = c.default_image_model ?? "seedream-5.5";
+        $("cfg-force-ratio").value = c.force_image_ratio ?? "";
+        $("cfg-quota-action").value = c.free_quota_exhausted_action ?? "fail_fast";
+        $("cfg-effort").value = c.default_reasoning_effort ?? "low";
+        $("cfg-img-timeout").value = c.image_timeout ?? 240;
+        $("cfg-chat-timeout").value = c.chat_timeout ?? 240;
+        $("cfg-cooldown").value = c.cooldown_seconds ?? 120;
+        $("cfg-credit-unit").value = c.work_credit_per_image ?? 12.71;
+
+        syncModelDropdowns();
+        setConfigDirty(false);
+        renderConfigRestartBanner();
+        if (notifySuccess) toast("已还原为已保存的配置", "ok");
+        return true;
+      })
+      .catch((err) => {
+        if (isCurrentSeq("config", seq) && !err.isAuthError) {
+          toast(`读取配置失败: ${err.message}`, "err");
+        }
+        return false;
+      })
+      .finally(() => {
+        if (state.inflight.config === p) delete state.inflight.config;
+      });
+    state.inflight.config = p;
+    return p;
+  }
+
+  function parseConfigNumber(id, label, { integer = true, min, max } = {}) {
+    const el = $(id);
+    const raw = (el ? el.value : "").trim();
+    if (raw === "") {
+      if (el) el.focus();
+      throw new Error(`${label}不能为空`);
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num)) {
+      if (el) el.focus();
+      throw new Error(`${label}必须是有效数字`);
+    }
+    if (integer && !Number.isInteger(num)) {
+      if (el) el.focus();
+      throw new Error(`${label}必须是整数`);
+    }
+    if ((min !== undefined && num < min) || (max !== undefined && num > max)) {
+      if (el) el.focus();
+      throw new Error(`${label}需在 ${min} ~ ${max} 之间`);
+    }
+    return num;
+  }
+
   async function saveConfigForm() {
+    const hostEl = $("cfg-host");
+    const host = (hostEl ? hostEl.value : "").trim();
+    if (!host || /\s/.test(host)) {
+      if (hostEl) hostEl.focus();
+      toast("监听地址 (Host) 不能为空且不能包含空白字符", "warn");
+      return;
+    }
+
+    let payload;
+    try {
+      payload = {
+        host,
+        port: parseConfigNumber("cfg-port", "监听端口", { integer: true, min: 1, max: 65535 }),
+        api_key: $("cfg-apikey").value.trim(),
+        pages: parseConfigNumber("cfg-pages", "并发标签页数量", { integer: true, min: 1, max: 6 }),
+        transport: $("cfg-transport").value,
+        headless: $("cfg-headless").checked,
+        auto_restart: $("cfg-autorestart").checked,
+        reuse_conversation: $("cfg-reuse-conv").checked,
+        reuse_max_turns: parseConfigNumber("cfg-reuse-max-turns", "单对话自动轮换轮次", { integer: true, min: 0, max: 200 }),
+        inject_single_image_guard: $("cfg-inject-guard").checked,
+        retry_transient_errors: $("cfg-retry-transient").checked,
+        keepalive_whitespace: $("cfg-keepalive-ws").checked,
+        default_image_model: $("cfg-def-model").value,
+        force_image_ratio: $("cfg-force-ratio").value,
+        free_quota_exhausted_action: $("cfg-quota-action").value,
+        default_reasoning_effort: $("cfg-effort").value,
+        image_timeout: parseConfigNumber("cfg-img-timeout", "生图超时时间", { integer: true, min: 30, max: 900 }),
+        chat_timeout: parseConfigNumber("cfg-chat-timeout", "对话超时时间", { integer: true, min: 30, max: 900 }),
+        cooldown_seconds: parseConfigNumber("cfg-cooldown", "风控冷却秒数", { integer: true, min: 0, max: 3600 }),
+        work_credit_per_image: parseConfigNumber("cfg-credit-unit", "单次积分估算值", { integer: false, min: 0, max: 10000 }),
+      };
+    } catch (valErr) {
+      toast(valErr.message, "warn");
+      return;
+    }
+
     const newAdminPwd = $("cfg-admin-pwd").value.trim();
-    const payload = {
-      host: $("cfg-host").value.trim(),
-      port: Number($("cfg-port").value),
-      api_key: $("cfg-apikey").value.trim(),
-      pages: Number($("cfg-pages").value),
-      transport: $("cfg-transport").value,
-      headless: $("cfg-headless").checked,
-      auto_restart: $("cfg-autorestart").checked,
-      reuse_conversation: $("cfg-reuse-conv").checked,
-      reuse_max_turns: Number($("cfg-reuse-max-turns").value),
-      inject_single_image_guard: $("cfg-inject-guard").checked,
-      retry_transient_errors: $("cfg-retry-transient").checked,
-      keepalive_whitespace: $("cfg-keepalive-ws").checked,
-      default_image_model: $("cfg-def-model").value,
-      force_image_ratio: $("cfg-force-ratio").value,
-      free_quota_exhausted_action: $("cfg-quota-action").value,
-      default_reasoning_effort: $("cfg-effort").value,
-      image_timeout: Number($("cfg-img-timeout").value),
-      chat_timeout: Number($("cfg-chat-timeout").value),
-      cooldown_seconds: Number($("cfg-cooldown").value),
-      work_credit_per_image: Number($("cfg-credit-unit").value),
-    };
+    const curAdminPwd = ($("cfg-current-admin-pwd") && $("cfg-current-admin-pwd").value.trim()) || "";
+
     if (state.clearAdminPassword) {
+      if (state.authStatus && !state.authStatus.local) {
+        const ok = confirm("当前正通过非本机地址访问，清除管理密码后远程管理入口将被立即锁定（仅允许本机 127.0.0.1 访问）。确定继续吗？");
+        if (!ok) return;
+      }
       payload.clear_admin_password = true;
+      if (curAdminPwd) payload.current_admin_password = curAdminPwd;
     } else if (newAdminPwd) {
       payload.admin_password = newAdminPwd;
+      if (state.adminPasswordSet && curAdminPwd) {
+        payload.current_admin_password = curAdminPwd;
+      }
     }
+
     try {
       const res = await api("/api/admin/config", {
         method: "PUT",
@@ -1170,30 +2158,24 @@ for chunk in stream:
           sessionStorage.setItem("db2api_admin_token", newAdminPwd);
         }
       }
+      state.fullApiKey = payload.api_key;
+      state.fullApiKeyLoaded = true;
+      setConfigDirty(false);
       toast("配置已保存到 config.json", "ok");
-      await loadConfigForm();
-      const banner = $("cfg-banner");
-      if (res.needs_app_restart) {
-        banner.innerHTML = `<div class="banner banner-warn"><span>你修改了监听地址或端口，关闭并重新打开本软件后生效。</span></div>`;
-      } else if (res.needs_worker_restart) {
-        banner.innerHTML = `<div class="banner banner-warn">
-          <span>你修改了标签页并发数或浏览器窗口显示开关，重启内置浏览器后立即生效。</span>
-          <button class="btn btn-sm btn-primary" onclick="window.__ui.restartWorker()">立即重启浏览器</button>
-        </div>`;
-      } else {
-        banner.innerHTML = "";
-      }
-      pollOverview();
+      await loadConfigForm({ force: true });
+      state.cfgBannerSig = "";
+      renderConfigRestartBanner(res);
+      pollOverview({ force: true });
     } catch (err) {
-      toast(`保存失败: ${err.message}`, "err");
+      if (!err.isAuthError) toast(`保存失败: ${err.message}`, "err");
     }
   }
 
   // ---------------- 8. API 试用 ----------------
 
-  function authHeaders() {
+  async function buildInferenceAuthHeaders() {
     const headers = { "Content-Type": "application/json" };
-    const key = state.overview && state.overview.config && state.overview.config.api_key;
+    const key = hasConfiguredApiKey() ? await ensureFullApiKey(true) : "";
     if (key) headers["Authorization"] = `Bearer ${key}`;
     return headers;
   }
@@ -1210,6 +2192,8 @@ for chunk in stream:
     const size = forceRatio || $("pg-img-size").value;
     const n = Number($("pg-img-n").value) || 1;
     const effort = $("pg-img-effort").value;
+
+    revokeGalleryObjectUrls();
 
     state.drawing = true;
     state.drawAbort = new AbortController();
@@ -1232,12 +2216,13 @@ for chunk in stream:
     </div>`;
 
     try {
+      const headers = await buildInferenceAuthHeaders();
       const body = { model, prompt, size, n, response_format: "b64_json" };
       if (model === "work") body.reasoning_effort = effort;
 
       const resp = await fetch("/v1/images/generations", {
         method: "POST",
-        headers: authHeaders(),
+        headers,
         body: JSON.stringify(body),
         signal: state.drawAbort.signal,
       });
@@ -1255,25 +2240,53 @@ for chunk in stream:
       }
 
       const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
-      const imgs = data.data || [];
+      const imgs = Array.isArray(data.data) ? data.data : [];
       const actualRatio = data.ratio || size;
       timerEl.textContent = `生成完成 · 共 ${imgs.length} 张 · 耗时 ${elapsed}s · 后端 ${data.backend || model} (${actualRatio})`;
 
-      box.innerHTML = `<div class="img-gallery">${imgs
+      const tsStamp = Date.now();
+      const cardsHtml = imgs
         .map((item, idx) => {
-          const mime = item.mime_type || "image/png";
-          const ext = mimeToExt(mime);
-          const src = item.b64_json ? `data:${mime};base64,${item.b64_json}` : item.url;
+          let src = "";
+          let ext = "png";
+          if (item && item.b64_json) {
+            const mime = sanitizeImageMime(item.mime_type);
+            if (!mime) {
+              return `<div class="img-card"><div class="muted" style="padding:24px;text-align:center;">#${idx + 1} 不支持的图片类型，已拦截</div></div>`;
+            }
+            ext = mimeToExt(mime);
+            try {
+              const blob = b64ToBlob(item.b64_json, mime);
+              src = URL.createObjectURL(blob);
+              state.galleryObjectUrls.push(src);
+            } catch {
+              return `<div class="img-card"><div class="muted" style="padding:24px;text-align:center;">#${idx + 1} 图片数据解码失败</div></div>`;
+            }
+          } else if (item && item.url) {
+            const safeUrl = normalizeSafeHttpUrl(item.url);
+            if (!safeUrl) {
+              return `<div class="img-card"><div class="muted" style="padding:24px;text-align:center;">#${idx + 1} 图片地址不安全，已拦截</div></div>`;
+            }
+            const mime = sanitizeImageMime(item.mime_type);
+            ext = mime ? mimeToExt(mime) : "png";
+            src = safeUrl;
+          } else {
+            return `<div class="img-card"><div class="muted" style="padding:24px;text-align:center;">#${idx + 1} 缺少图片内容</div></div>`;
+          }
+
+          const filename = `doubao_${tsStamp}_${idx + 1}.${ext}`;
           return `<div class="img-card">
-            <img src="${src}" alt="generated-${idx}" onclick="window.__ui.openLightbox(this.src, 'doubao_${Date.now()}_${idx + 1}.${ext}')" />
+            <img src="${esc(src)}" alt="generated-${idx}" data-action="lightbox" data-filename="${esc(filename)}" />
             <div class="img-card-bar">
               <span>#${idx + 1} · ${esc(data.backend || model)} (${esc(actualRatio)})</span>
-              <a class="btn btn-sm" href="${src}" download="doubao_${Date.now()}_${idx + 1}.${ext}">保存图片</a>
+              <a class="btn btn-sm" href="${esc(src)}" download="${esc(filename)}">保存图片</a>
             </div>
           </div>`;
         })
-        .join("")}</div>`;
-      pollOverview();
+        .join("");
+
+      box.innerHTML = `<div class="img-gallery">${cardsHtml}</div>`;
+      pollOverview({ force: true });
     } catch (err) {
       if (err && err.name === "AbortError") {
         timerEl.textContent = "已取消";
@@ -1294,17 +2307,19 @@ for chunk in stream:
     }
   }
 
-  function renderChatBubbleContent(bubble, text) {
-    if (!text) {
-      bubble.textContent = "";
+  function renderFinalChatBubble(bubble, text, errorNote = "") {
+    const content = String(text || "");
+    if (!content && !errorNote) {
+      bubble.classList.remove("md-body");
+      bubble.textContent = "(空回复)";
       return;
     }
-    // Render safely with markdown images/code when markdown syntax appears.
-    if (/!\[[^\]]*\]\(https?:\/\/|`[^`]+`|\*\*[^*]+\*\*/.test(text)) {
-      bubble.innerHTML = renderMarkdownSafe(text);
-    } else {
-      bubble.textContent = text;
-    }
+    bubble.classList.add("md-body");
+    const mdHtml = content ? renderMarkdownSafe(content) : "";
+    const errHtml = errorNote
+      ? `<p style="color:var(--danger);margin-top:8px;">${esc(errorNote)}</p>`
+      : "";
+    bubble.innerHTML = mdHtml + errHtml;
   }
 
   async function runPlaygroundChat() {
@@ -1334,26 +2349,42 @@ for chunk in stream:
     if (cancelChatBtn) cancelChatBtn.style.display = "inline-flex";
 
     let reply = "";
+    let rafId = null;
+    const scheduleStreamPaint = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        botBubble.textContent = reply;
+        chatBox.scrollTop = chatBox.scrollHeight;
+      });
+    };
+    const cancelStreamPaint = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
     const consumeSseBlock = (block) => {
       for (const line of block.split("\n")) {
         if (!line.startsWith("data:")) continue;
         const raw = line.slice(5).trim();
         if (!raw || raw === "[DONE]") continue;
         const parsed = JSON.parse(raw);
-        if (parsed.error) throw new Error(parsed.error.message);
+        if (parsed.error) throw new Error(parsed.error.message || "对话服务返回错误");
         const piece = parsed.choices?.[0]?.delta?.content || "";
         if (piece) {
           reply += piece;
-          renderChatBubbleContent(botBubble, reply);
-          chatBox.scrollTop = chatBox.scrollHeight;
+          scheduleStreamPaint();
         }
       }
     };
 
     try {
+      const headers = await buildInferenceAuthHeaders();
       const resp = await fetch("/v1/chat/completions", {
         method: "POST",
-        headers: authHeaders(),
+        headers,
         body: JSON.stringify({
           model: $("pg-chat-model").value,
           messages: state.chatHistory,
@@ -1387,22 +2418,39 @@ for chunk in stream:
           if (block.trim()) consumeSseBlock(block);
         }
       }
-      if (!reply) botBubble.textContent = "(空回复)";
-      state.chatHistory.push({ role: "assistant", content: reply });
+
+      cancelStreamPaint();
+      if (!reply.trim()) {
+        renderFinalChatBubble(botBubble, "");
+        state.chatHistory.pop();
+      } else {
+        renderFinalChatBubble(botBubble, reply);
+        state.chatHistory.push({ role: "assistant", content: reply });
+      }
+      chatBox.scrollTop = chatBox.scrollHeight;
     } catch (err) {
+      cancelStreamPaint();
       if (err && err.name === "AbortError") {
-        if (reply) {
-          renderChatBubbleContent(botBubble, `${reply}\n\n[已停止生成]`);
+        if (reply.trim()) {
+          renderFinalChatBubble(botBubble, reply, "[已停止生成]");
           state.chatHistory.push({ role: "assistant", content: reply });
         } else {
+          botBubble.classList.remove("md-body");
           botBubble.textContent = "[已停止生成]";
           state.chatHistory.pop();
         }
       } else {
-        botBubble.textContent = `[请求出错] ${err.message}`;
+        if (reply.trim()) {
+          renderFinalChatBubble(botBubble, reply, `[请求中断] ${err.message}`);
+        } else {
+          botBubble.classList.remove("md-body");
+          botBubble.textContent = `[请求出错] ${err.message}`;
+        }
         state.chatHistory.pop();
       }
+      chatBox.scrollTop = chatBox.scrollHeight;
     } finally {
+      cancelStreamPaint();
       state.chatting = false;
       state.chatAbort = null;
       $("btn-pg-chat-send").disabled = false;
@@ -1410,7 +2458,7 @@ for chunk in stream:
     }
   }
 
-  // ---------------- 9. 版本与更新 ----------------
+  // ---------------- 9. 版本与更新 & 安全 Markdown 渲染 ----------------
 
   function fmtVer(ver) {
     const s = String(ver || "").trim();
@@ -1435,33 +2483,61 @@ for chunk in stream:
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
-  function isSafeHttpUrl(url) {
-    return /^https?:\/\/[^\s"'<>]+$/i.test(String(url || "").trim());
+  function formatEmphasis(escapedText) {
+    let out = escapedText;
+    out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    return out;
   }
 
   function renderInlineMd(rawText) {
-    const escaped = esc(rawText).replace(/'/g, "&#39;");
-    const parts = escaped.split(/(`[^`\n]+`)/g);
-    return parts.map((part) => {
-      if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-        return `<code>${part.slice(1, -1)}</code>`;
-      }
-      let out = part;
-      out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, rawUrl) => {
-        const unescapedUrl = rawUrl.replace(/&amp;/g, "&");
-        if (!isSafeHttpUrl(unescapedUrl)) return alt;
-        const safeUrl = esc(unescapedUrl);
-        return `<img src="${safeUrl}" alt="${alt}" onclick="window.__ui.openLightbox(this.src, 'doubao_chat.png')" />`;
-      });
-      out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, rawUrl) => {
-        const unescapedUrl = rawUrl.replace(/&amp;/g, "&");
-        if (!isSafeHttpUrl(unescapedUrl)) return label;
-        return `<a href="${esc(unescapedUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-      });
-      out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-      out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-      return out;
-    }).join("");
+    // Strip NUL so NUL-delimited placeholders can never collide with untrusted input.
+    let src = String(rawText ?? "").replace(/\u0000/g, "");
+    const tokens = [];
+    const stash = (html, raw) => {
+      const idx = tokens.length;
+      tokens.push({ html, raw });
+      return `\u0000T${idx}\u0000`;
+    };
+    const resolveRaw = (str) =>
+      String(str ?? "").replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]?.raw ?? "");
+
+    // 1. Inline code spans
+    src = src.replace(/`([^`\n]+)`/g, (full, code) => stash(`<code>${esc(code)}</code>`, full));
+
+    // 2. Markdown images ![alt](url) — extracted into isolated placeholders so link/emphasis
+    //    passes can never see or cross into generated HTML attributes.
+    src = src.replace(/!\[([^\]\n]*)\]\(([^)\s]+)\)/g, (full, alt, rawUrl) => {
+      const plainAlt = resolveRaw(alt);
+      const plainUrl = resolveRaw(rawUrl);
+      const safeUrl = normalizeSafeHttpUrl(plainUrl);
+      if (!safeUrl) return stash(esc(plainAlt), full);
+      return stash(
+        `<img src="${esc(safeUrl)}" alt="${esc(plainAlt)}" data-action="lightbox" data-filename="doubao_chat.png" />`,
+        full
+      );
+    });
+
+    // 3. Markdown links [label](url)
+    src = src.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (full, label, rawUrl) => {
+      const plainUrl = resolveRaw(rawUrl);
+      const safeUrl = normalizeSafeHttpUrl(plainUrl);
+      const safeLabel = formatEmphasis(esc(label));
+      if (!safeUrl) return stash(safeLabel, full);
+      return stash(
+        `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`,
+        full
+      );
+    });
+
+    // 4. Escape remaining plain text and apply bold/italic only to escaped plain text.
+    let out = formatEmphasis(esc(src));
+
+    // 5. Restore stashed HTML tokens (max 2 passes for code/img nested inside link labels).
+    for (let pass = 0; pass < 2 && out.includes("\u0000T"); pass++) {
+      out = out.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]?.html ?? "");
+    }
+    return out;
   }
 
   function renderMarkdownSafe(md) {
@@ -1473,7 +2549,8 @@ for chunk in stream:
     let i = 0;
 
     const isTableSep = (line) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
-    const splitTableRow = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+    const splitTableRow = (line) =>
+      line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
 
     while (i < lines.length) {
       const line = lines[i];
@@ -1583,7 +2660,7 @@ for chunk in stream:
       dot.hidden = !(data && data.ok && data.has_update);
     }
 
-    const curVer = (data && data.current_version) || (state.overview && state.overview.version) || "0.2.1";
+    const curVer = (data && data.current_version) || state.meta.version || "0.2.1";
     const curEl = $("ver-current");
     const latestEl = $("ver-latest");
     const pubEl = $("ver-published");
@@ -1605,9 +2682,8 @@ for chunk in stream:
       return;
     }
 
-    const releaseUrl = isSafeHttpUrl(data.release_url)
-      ? data.release_url
-      : "https://github.com/z992337385-byte/doubao2api/releases";
+    const fallbackReleaseUrl = `${state.meta.repo_url}/releases`;
+    const releaseUrl = normalizeSafeHttpUrl(data.release_url) || fallbackReleaseUrl;
     if (ghLink) ghLink.href = releaseUrl;
 
     if (data.ok) {
@@ -1629,10 +2705,14 @@ for chunk in stream:
       if (zipLink) {
         const assets = Array.isArray(data.assets) ? data.assets : [];
         const zipAsset = assets.find(
-          (a) => a && typeof a.name === "string" && a.name.toLowerCase().endsWith(".zip") && isSafeHttpUrl(a.download_url)
+          (a) =>
+            a &&
+            typeof a.name === "string" &&
+            a.name.toLowerCase().endsWith(".zip") &&
+            isSafeHttpUrl(a.download_url)
         );
         if (zipAsset) {
-          zipLink.href = zipAsset.download_url;
+          zipLink.href = normalizeSafeHttpUrl(zipAsset.download_url);
           const sizeStr = fmtBytes(zipAsset.size);
           zipLink.title = sizeStr ? `${zipAsset.name} (${sizeStr})` : zipAsset.name;
           zipLink.hidden = false;
@@ -1644,7 +2724,8 @@ for chunk in stream:
       if (notesTitleEl) notesTitleEl.textContent = `${latestText} 更新说明`;
       if (notesBox) {
         const rendered = renderMarkdownSafe(data.release_notes);
-        notesBox.innerHTML = rendered || `<div class="muted">该发行版本未提供更新说明，可点击「在 GitHub 查看」。</div>`;
+        notesBox.innerHTML =
+          rendered || `<div class="muted">该发行版本未提供更新说明，可点击「在 GitHub 查看」。</div>`;
       }
     } else {
       if (latestEl) latestEl.textContent = "暂未获取";
@@ -1662,7 +2743,7 @@ for chunk in stream:
   }
 
   async function checkUpdates(force = false, silent = false) {
-    if (state.checkingUpdate) return;
+    if (state.authBlocked || state.checkingUpdate) return;
     state.checkingUpdate = true;
     const btn = $("btn-check-update");
     if (btn) {
@@ -1684,12 +2765,13 @@ for chunk in stream:
         }
       }
     } catch (err) {
+      if (err && err.isAuthError) return;
       const fallback = {
         ok: false,
-        current_version: (state.overview && state.overview.version) || "0.2.1",
+        current_version: state.meta.version || "0.2.1",
         latest_version: "",
         has_update: false,
-        release_url: "https://github.com/z992337385-byte/doubao2api/releases",
+        release_url: `${state.meta.repo_url}/releases`,
         release_notes: "",
         assets: [],
         error: `检查更新失败：${err.message}`,
@@ -1706,166 +2788,256 @@ for chunk in stream:
     }
   }
 
-  async function loadVersion() {
+  async function loadVersion({ force = false } = {}) {
+    if (state.authBlocked) return;
     if (state.updateInfo) {
       renderUpdateState(state.updateInfo);
     } else {
       checkUpdates(false, true);
     }
-    try {
-      const v = await api("/api/admin/version");
-      $("version-info-box").innerHTML = `
-        <table class="table">
-          <tbody>
-            <tr><td style="width:180px;" class="muted">软件版本</td><td class="mono"><b>Doubao2API v${esc(v.version)}</b></td></tr>
-            <tr><td class="muted">监听地址</td><td class="mono">${esc(v.listen.base_url)}</td></tr>
-            <tr><td class="muted">Python 运行环境</td><td class="mono">Python ${esc(v.python)} (${esc(v.platform)})</td></tr>
-            <tr><td class="muted">工作目录</td><td class="mono">${esc(v.workspace)}</td></tr>
-            <tr><td class="muted">内置 Camoufox 浏览器</td><td>${v.camoufox_present ? '<span class="badge badge-ok">已就绪</span>' : '<span class="badge badge-err">未找到</span>'} <span class="mono muted" style="font-size:12px;">${esc(v.camoufox_path)}</span></td></tr>
-            <tr><td class="muted">配置文件路径</td><td class="mono">${esc(v.config_path)}</td></tr>
-            <tr><td class="muted">登录态缓存文件</td><td class="mono">${esc(v.session_path)}</td></tr>
-            <tr><td class="muted">日志与统计目录</td><td class="mono">${esc(v.log_dir)}  |  ${esc(v.data_dir)}</td></tr>
-          </tbody>
-        </table>`;
-    } catch (err) {
-      $("version-info-box").textContent = `读取失败: ${err.message}`;
-    }
+    if (!force && state.inflight.version) return state.inflight.version;
+    const seq = nextSeq("version");
+
+    const p = api("/api/admin/version")
+      .then((v) => {
+        if (!isCurrentSeq("version", seq)) return;
+        applyServerMeta({ version: v.version, meta: { version: v.version, repo_url: v.repo_url } });
+        $("version-info-box").innerHTML = `
+          <table class="table">
+            <tbody>
+              <tr><td style="width:180px;" class="muted">软件版本</td><td class="mono"><b>Doubao2API v${esc(v.version)}</b></td></tr>
+              <tr><td class="muted">监听地址</td><td class="mono">${esc(v.listen && v.listen.base_url)}</td></tr>
+              <tr><td class="muted">Python 运行环境</td><td class="mono">Python ${esc(v.python)} (${esc(v.platform)})</td></tr>
+              <tr><td class="muted">工作目录</td><td class="mono">${esc(v.workspace)}</td></tr>
+              <tr><td class="muted">内置 Camoufox 浏览器</td><td>${v.camoufox_present ? '<span class="badge badge-ok">已就绪</span>' : '<span class="badge badge-err">未找到</span>'} <span class="mono muted" style="font-size:12px;">${esc(v.camoufox_path)}</span></td></tr>
+              <tr><td class="muted">配置文件路径</td><td class="mono">${esc(v.config_path)}</td></tr>
+              <tr><td class="muted">登录态缓存文件</td><td class="mono">${esc(v.session_path)}</td></tr>
+              <tr><td class="muted">日志与统计目录</td><td class="mono">${esc(v.log_dir)}  |  ${esc(v.data_dir)}</td></tr>
+            </tbody>
+          </table>`;
+      })
+      .catch((err) => {
+        if (isCurrentSeq("version", seq) && !err.isAuthError) {
+          $("version-info-box").textContent = `读取失败: ${err.message}`;
+        }
+      })
+      .finally(() => {
+        if (state.inflight.version === p) delete state.inflight.version;
+      });
+    state.inflight.version = p;
+    return p;
   }
 
-  // ---------------- Public Action Handlers ----------------
+  // ---------------- Action Handlers (Delegated, No Inline Handlers) ----------------
 
-  window.__ui = {
-    async extractSession() {
-      $("acc-dropdown").classList.remove("open");
-      toast("正在从豆包桌面客户端提取 Cookie…", "warn");
+  async function extractSession(triggerBtn = null) {
+    $("acc-dropdown").classList.remove("open");
+    await withBusy(triggerBtn, async () => {
+      toast("正在从豆包桌面客户端提取 Cookie（可能需 10~60 秒）…", "warn");
       try {
         await api("/api/admin/account/refresh", {
           method: "POST",
           body: JSON.stringify({ restart_worker: true }),
+          timeoutMs: 210000,
         });
         toast("提取成功，正在重启内置浏览器加载新登录态", "ok");
-        await pollOverview();
-        loadAccount();
+        await pollOverview({ force: true });
+        await loadAccount(true, { force: true });
       } catch (err) {
-        toast(`提取失败: ${err.message}`, "err");
+        if (!err.isAuthError) toast(`提取失败: ${err.message}`, "err");
       }
-    },
+    });
+  }
 
-    openImport() {
-      $("acc-dropdown").classList.remove("open");
-      $("modal-import").classList.add("open");
-    },
+  function openImport() {
+    $("acc-dropdown").classList.remove("open");
+    openModal("modal-import", "import-cookie-text");
+  }
 
-    async restartWorker() {
+  function closeImport() {
+    const ta = $("import-cookie-text");
+    if (ta) ta.value = "";
+    closeModal("modal-import");
+  }
+
+  async function restartWorker(triggerBtn = null) {
+    await withBusy(triggerBtn, async () => {
       try {
         await api("/api/admin/worker/restart", { method: "POST" });
         toast("正在重启内置浏览器…", "ok");
-        $("cfg-banner").innerHTML = "";
-        setTimeout(pollOverview, 400);
+        if (state.overview) {
+          state.overview.pending_worker_restart = false;
+        }
+        state.cfgBannerSig = "";
+        renderConfigRestartBanner();
+        setTimeout(() => pollOverview({ force: true }), 400);
       } catch (err) {
-        toast(`重启失败: ${err.message}`, "err");
+        if (!err.isAuthError) toast(`重启失败: ${err.message}`, "err");
       }
-    },
+    });
+  }
 
-    async toggleModel(modelId, enabled) {
-      try {
-        const res = await api("/api/admin/models/toggle", {
-          method: "POST",
-          body: JSON.stringify({ model_id: modelId, enabled }),
-        });
-        state.models = res.models || [];
-        toast(`模型 ${modelId} 已${enabled ? "启用" : "停用"}`, "ok");
-        renderModels();
-        syncModelDropdowns();
-        pollOverview();
-      } catch (err) {
-        toast(`操作失败: ${err.message}`, "err");
-        loadModels();
+  async function toggleModel(modelId, enabled, checkboxEl = null) {
+    if (!modelId || state.togglingModels.has(modelId)) return;
+    const modelObj = state.models.find((m) => m.id === modelId);
+    if (!enabled && modelObj && modelObj.is_default) {
+      if (checkboxEl) checkboxEl.checked = true;
+      toast("当前默认生图模型不可直接停用，请先将其他模型设为默认", "warn");
+      return;
+    }
+
+    state.togglingModels.add(modelId);
+    if (checkboxEl) checkboxEl.disabled = true;
+    try {
+      const res = await api("/api/admin/models/toggle", {
+        method: "POST",
+        body: JSON.stringify({ model_id: modelId, enabled }),
+      });
+      state.models = res.models || [];
+      if (res.default_image_model) state.defaultImageModel = res.default_image_model;
+      if (state.overview && state.overview.config) {
+        state.overview.config.disabled_models = state.models
+          .filter((m) => !m.enabled)
+          .map((m) => m.id);
       }
-    },
+      toast(`模型 ${modelId} 已${enabled ? "启用" : "停用"}`, "ok");
+      renderModels();
+      syncModelDropdowns();
+      if (state.activeTab === "access") renderAccess();
+      pollOverview({ force: true });
+    } catch (err) {
+      if (!err.isAuthError) toast(`操作失败: ${err.message}`, "err");
+      await loadModels({ force: true });
+    } finally {
+      state.togglingModels.delete(modelId);
+      renderModels();
+    }
+  }
 
-    async setDefaultModel(modelId) {
+  async function setDefaultModel(modelId, triggerBtn = null) {
+    if (!modelId) return;
+    await withBusy(triggerBtn, async () => {
       try {
         const res = await api("/api/admin/models/default", {
           method: "POST",
           body: JSON.stringify({ model_id: modelId }),
         });
         state.models = res.models || [];
-        state.defaultImageModel = res.default_image_model;
+        state.defaultImageModel = res.default_image_model || modelId;
+        if (state.overview && state.overview.config) {
+          state.overview.config.default_image_model = state.defaultImageModel;
+          state.overview.config.disabled_models = state.models
+            .filter((m) => !m.enabled)
+            .map((m) => m.id);
+        }
         toast(`已将 ${modelId} 设为默认生图模型`, "ok");
         renderModels();
-        pollOverview();
+        syncModelDropdowns();
+        pollOverview({ force: true });
       } catch (err) {
-        toast(`设置失败: ${err.message}`, "err");
+        if (!err.isAuthError) toast(`设置失败: ${err.message}`, "err");
       }
-    },
+    });
+  }
 
-    async clearCooldown() {
+  async function clearCooldown(triggerBtn = null) {
+    await withBusy(triggerBtn, async () => {
       try {
         await api("/api/admin/cooldown/clear", { method: "POST" });
         toast("已解除风控冷却", "ok");
         state.lastRequestsSig = "";
-        loadRequests();
-        pollOverview();
+        state.cooldownBannerMode = "";
+        await loadRequests({ force: true });
+        pollOverview({ force: true });
       } catch (err) {
-        toast(`解除冷却失败: ${err.message}`, "err");
+        if (!err.isAuthError) toast(`解除冷却失败: ${err.message}`, "err");
       }
-    },
+    });
+  }
 
-    async clearFreeQuota() {
+  async function clearFreeQuota(triggerBtn = null) {
+    await withBusy(triggerBtn, async () => {
       try {
         await api("/api/admin/quota/clear", { method: "POST" });
         toast("已清除今日免费额度耗尽标记", "ok");
         state.lastRequestsSig = "";
-        loadRequests();
-        pollOverview();
+        state.quotaBannerSig = "";
+        await loadRequests({ force: true });
+        pollOverview({ force: true });
       } catch (err) {
-        toast(`清除标记失败: ${err.message}`, "err");
+        if (!err.isAuthError) toast(`清除标记失败: ${err.message}`, "err");
       }
-    },
+    });
+  }
 
-    gotoTab(tab) {
-      switchTab(tab);
-    },
+  // ---------------- Polling Lifecycle ----------------
 
-    openReqDetail(reqId) {
-      // Do not open modal if the user just finished highlighting text in the row.
-      const sel = window.getSelection ? window.getSelection().toString() : "";
-      if (sel) return;
-      const r = state.recentById[reqId];
-      if (!r) return;
-      state.detailPromptText = r.prompt_full || r.prompt_preview || "";
-      $("req-detail-title").textContent = `请求详情 #${r.id}`;
-      const metaItems = [
-        `模型：${r.model || "-"}（${r.kind || "-"}）`,
-        `比例：${r.ratio || "auto"}`,
-        `通道：${r.transport || "-"}`,
-        `状态：${r.status} (HTTP ${r.http_status})`,
-        `耗时：${r.duration_s}s`,
-        `时间：${r.started_time || "-"} → ${r.finished_time || "-"}`,
-      ];
-      const errFull = r.error_full || r.error || "";
-      $("req-detail-body").innerHTML = `
-        <div class="meta-chips mono">${metaItems.map((m) => `<span class="meta-chip">${esc(m)}</span>`).join("")}</div>
-        <div>
-          <div style="font-size:12.5px;font-weight:600;margin-bottom:5px;">原始提示词</div>
-          <pre class="detail-pre">${esc(state.detailPromptText || "(空)")}</pre>
-        </div>
-        ${errFull ? `<div>
-          <div style="font-size:12.5px;font-weight:600;color:var(--danger);margin-bottom:5px;">错误信息</div>
-          <pre class="detail-pre" style="border-color:var(--danger-border);">${esc(errFull)}</pre>
-        </div>` : ""}
-      `;
-      $("modal-req-detail").classList.add("open");
-    },
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
 
-    openLightbox(src, filename = "doubao.png") {
-      $("lightbox-img").src = src;
-      $("lightbox-download").href = src;
-      $("lightbox-download").download = filename;
-      $("modal-lightbox").classList.add("open");
-    },
-  };
+  function scheduleNextPoll() {
+    stopPolling();
+    if (document.hidden || state.authBlocked) return;
+    state.pollTimer = setTimeout(runPollTick, 2400);
+  }
+
+  async function runPollTick() {
+    state.pollTimer = null;
+    if (document.hidden || state.authBlocked) return;
+
+    if (!state.authStatus) {
+      await bootstrapAuthAndStart();
+      return;
+    }
+
+    const tasks = [pollOverview()];
+    if (state.activeTab === "logs" && !state.logStream) {
+      tasks.push(pollLogs(true));
+    } else if (state.activeTab === "requests") {
+      tasks.push(loadRequests());
+    } else if (state.activeTab === "account") {
+      tasks.push(loadAccount(false));
+    }
+    await Promise.allSettled(tasks);
+    scheduleNextPoll();
+  }
+
+  async function bootstrapAuthAndStart() {
+    try {
+      const authStatus = await api("/api/admin/auth/status", { suppressAuthModal: true });
+      state.authStatus = authStatus;
+      if (authStatus.auth_required && !state.adminToken) {
+        enterAuthRequiredState(authStatus);
+        return false;
+      }
+      state.authBlocked = false;
+      const ovRes = await pollOverview({ force: true });
+      if (ovRes === "auth_error") {
+        state.adminToken = "";
+        sessionStorage.removeItem("db2api_admin_token");
+        return false;
+      }
+      if (state.activeTab !== "account" && state.activeTab !== "models") {
+        loadModels({ force: true });
+      }
+      switchTab(state.activeTab);
+      checkUpdates(false, true);
+      scheduleNextPoll();
+      return true;
+    } catch (err) {
+      if (err && err.isAuthError) {
+        enterAuthRequiredState(state.authStatus, err.message);
+        return false;
+      }
+      setSidebarStatus("连接断开", "status-text error", "无法连接本地服务");
+      scheduleNextPoll();
+      return false;
+    }
+  }
 
   // ---------------- Wire Events ----------------
 
@@ -1881,6 +3053,18 @@ for chunk in stream:
       copyText(url, `已复制控制台地址 ${url}`);
     });
 
+    const btnMobileMenu = $("btn-mobile-menu");
+    if (btnMobileMenu) {
+      btnMobileMenu.addEventListener("click", () => {
+        const isOpen = $("app-sidebar").classList.contains("open");
+        setMobileSidebarOpen(!isOpen);
+      });
+    }
+    const sidebarBackdrop = $("sidebar-backdrop");
+    if (sidebarBackdrop) {
+      sidebarBackdrop.addEventListener("click", () => setMobileSidebarOpen(false));
+    }
+
     document.querySelectorAll("#sidebar-nav .nav-item").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
@@ -1889,78 +3073,131 @@ for chunk in stream:
       btn.addEventListener("click", () => switchTab(btn.dataset.goto));
     });
 
-    $("btn-worker-toggle").addEventListener("click", async (e) => {
-      const action = e.currentTarget.dataset.action || "stop";
-      try {
-        await api(`/api/admin/worker/${action}`, { method: "POST" });
-        toast(action === "stop" ? "正在停止工作服务…" : "正在启动工作服务…", "ok");
-        setTimeout(pollOverview, 350);
-      } catch (err) {
-        toast(`操作失败: ${err.message}`, "err");
-      }
+    $("btn-worker-toggle").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const action = btn.dataset.action || "stop";
+      withBusy(btn, async () => {
+        try {
+          await api(`/api/admin/worker/${action}`, { method: "POST" });
+          toast(action === "stop" ? "正在停止工作服务…" : "正在启动工作服务…", "ok");
+          setTimeout(() => pollOverview({ force: true }), 350);
+        } catch (err) {
+          if (!err.isAuthError) toast(`操作失败: ${err.message}`, "err");
+        }
+      });
     });
 
-    $("btn-worker-restart").addEventListener("click", () => window.__ui.restartWorker());
+    $("btn-worker-restart").addEventListener("click", (e) => restartWorker(e.currentTarget));
 
     // Logs
-    $("btn-logs-clear").addEventListener("click", async () => {
-      try {
-        await api("/api/admin/logs/clear", { method: "POST" });
-        state.allLogs = [];
-        renderLogs();
-      } catch (err) {
-        toast(`清空日志失败: ${err.message}`, "err");
-      }
+    $("btn-logs-clear").addEventListener("click", (e) => {
+      withBusy(
+        e.currentTarget,
+        async () => {
+          const preClearSeq = state.lastLogSeq;
+          try {
+            const res = await api("/api/admin/logs/clear", { method: "POST" });
+            if (typeof res.latest_seq === "number") {
+              if (res.latest_seq < preClearSeq) {
+                state.allLogs = [];
+                state.lastLogSeq = res.latest_seq;
+                disconnectLogStream(true);
+                renderLogs();
+                connectLogStream();
+              } else {
+                state.allLogs = state.allLogs.filter((entry) => entry.seq > res.latest_seq);
+                state.lastLogSeq = Math.max(state.lastLogSeq, res.latest_seq);
+                renderLogs();
+              }
+            } else {
+              state.allLogs = [];
+              renderLogs();
+              await pollLogs(false, { connectAfter: true, force: true });
+            }
+            toast("已清空内存日志", "ok");
+          } catch (err) {
+            if (!err.isAuthError) toast(`清空日志失败: ${err.message}`, "err");
+          }
+        },
+        "清空中…"
+      );
     });
     ["log-search", "log-level", "log-source"].forEach((id) =>
       $(id).addEventListener("input", renderLogs)
     );
 
     // Account
-    $("btn-acc-refresh-state").addEventListener("click", () => {
-      pollOverview();
-      loadAccount(true);
-      toast("状态已刷新", "ok");
+    $("btn-acc-refresh-state").addEventListener("click", (e) => {
+      withBusy(
+        e.currentTarget,
+        async () => {
+          const results = await Promise.allSettled([
+            pollOverview({ force: true }),
+            loadAccount(true, { force: true }),
+          ]);
+          const allOk = results.every((r) => r.status === "fulfilled" && r.value === true);
+          if (allOk) {
+            toast("状态已刷新", "ok");
+          } else if (!state.authBlocked) {
+            toast("部分状态刷新失败，请稍后重试", "warn");
+          }
+        },
+        "刷新中…"
+      );
     });
     $("btn-acc-menu-trigger").addEventListener("click", (e) => {
       e.stopPropagation();
       $("acc-dropdown").classList.toggle("open");
     });
     document.addEventListener("click", () => $("acc-dropdown").classList.remove("open"));
-    $("btn-acc-extract").addEventListener("click", () => window.__ui.extractSession());
-    $("btn-acc-import-open").addEventListener("click", () => window.__ui.openImport());
+    $("btn-acc-extract").addEventListener("click", (e) => extractSession(e.currentTarget));
+    $("btn-acc-import-open").addEventListener("click", openImport);
     ["acc-filter", "acc-status-filter"].forEach((id) =>
       $(id).addEventListener("input", () => {
         if (state.accountData) renderAccount(state.accountData, true);
       })
     );
 
+    // Account table delegated actions
+    $("acc-table-body").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-action]");
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === "extract-session") extractSession(btn);
+      else if (action === "open-import") openImport();
+      else if (action === "restart-worker") restartWorker(btn);
+    });
+
     // Import Modal
-    const closeImport = () => $("modal-import").classList.remove("open");
     $("btn-import-close").addEventListener("click", closeImport);
     $("btn-import-cancel").addEventListener("click", closeImport);
     $("modal-import").addEventListener("click", (e) => {
       if (e.target === $("modal-import")) closeImport();
     });
-    $("btn-import-submit").addEventListener("click", async () => {
-      const raw = $("import-cookie-text").value.trim();
-      if (!raw) {
-        toast("请先粘贴 Cookie 内容", "warn");
-        return;
-      }
-      try {
-        await api("/api/admin/account/import", {
-          method: "POST",
-          body: JSON.stringify({ raw, restart_worker: true }),
-        });
-        $("import-cookie-text").value = "";
-        closeImport();
-        toast("Cookie 导入成功，正在重启浏览器", "ok");
-        await pollOverview();
-        loadAccount(true);
-      } catch (err) {
-        toast(err.message, "err");
-      }
+    $("btn-import-submit").addEventListener("click", (e) => {
+      withBusy(
+        e.currentTarget,
+        async () => {
+          const raw = $("import-cookie-text").value.trim();
+          if (!raw) {
+            toast("请先粘贴 Cookie 内容", "warn");
+            return;
+          }
+          try {
+            await api("/api/admin/account/import", {
+              method: "POST",
+              body: JSON.stringify({ raw, restart_worker: true }),
+            });
+            closeImport();
+            toast("Cookie 导入成功，正在重启浏览器", "ok");
+            await pollOverview({ force: true });
+            loadAccount(true, { force: true });
+          } catch (err) {
+            if (!err.isAuthError) toast(err.message, "err");
+          }
+        },
+        "导入中…"
+      );
     });
 
     // Access
@@ -1973,19 +3210,54 @@ for chunk in stream:
     }
     const btnToggleMask = $("btn-toggle-key-mask");
     if (btnToggleMask) {
-      btnToggleMask.addEventListener("click", () => {
-        state.revealApiKey = !state.revealApiKey;
-        renderAccess();
+      btnToggleMask.addEventListener("click", (e) => {
+        withBusy(e.currentTarget, async () => {
+          if (!state.revealApiKey && hasConfiguredApiKey() && !state.fullApiKey) {
+            await ensureFullApiKey(false);
+          }
+          state.revealApiKey = !state.revealApiKey;
+          renderAccess();
+        });
       });
     }
     const btnCopyKey = $("btn-copy-key");
     if (btnCopyKey) {
-      btnCopyKey.addEventListener("click", () => {
-        const key = (state.overview && state.overview.config && state.overview.config.api_key) || "";
-        if (key) copyText(key, "API Key 已复制");
+      btnCopyKey.addEventListener("click", (e) => {
+        withBusy(e.currentTarget, async () => {
+          const key = await ensureFullApiKey(false);
+          if (key) {
+            copyText(key, "API Key 已复制");
+          } else {
+            toast("未能获取完整 API Key", "warn");
+          }
+        });
       });
     }
-    $("btn-copy-snippet").addEventListener("click", () => copyText($("snippet-box").textContent, "示例代码已复制"));
+    $("btn-copy-snippet").addEventListener("click", (e) => {
+      withBusy(e.currentTarget, async () => {
+        const ov = state.overview;
+        if (!ov) {
+          copyText($("snippet-box").textContent, "示例代码已复制");
+          return;
+        }
+        if (hasConfiguredApiKey()) {
+          const realKey = await ensureFullApiKey(true);
+          if (realKey) {
+            const snippets = buildAccessSnippets(ov, realKey);
+            const code = snippets[state.activeSnippet] || snippets.client;
+            copyText(code, "示例代码已复制（含完整 API Key）");
+          } else {
+            await copyText(
+              $("snippet-box").textContent,
+              "未能获取完整密钥，已复制含掩码 **** 的示例（粘贴前请替换为真实 API Key）",
+              "warn"
+            );
+          }
+        } else {
+          copyText($("snippet-box").textContent, "示例代码已复制");
+        }
+      });
+    });
     document.querySelectorAll("#snippet-tabs .sub-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
         document.querySelectorAll("#snippet-tabs .sub-tab").forEach((t) => t.classList.remove("active"));
@@ -1996,47 +3268,125 @@ for chunk in stream:
     });
 
     // Models
-    $("btn-models-refresh").addEventListener("click", loadModels);
+    $("btn-models-refresh").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, () => loadModels({ force: true }))
+    );
     ["models-search", "models-kind"].forEach((id) =>
       $(id).addEventListener("input", renderModels)
     );
+    $("models-tbody").addEventListener("click", (e) => {
+      const btn = e.target.closest('[data-action="set-default-model"]');
+      if (!btn) return;
+      setDefaultModel(btn.dataset.modelId, btn);
+    });
+    $("models-tbody").addEventListener("change", (e) => {
+      const input = e.target.closest('input[data-action="toggle-model"]');
+      if (!input) return;
+      toggleModel(input.dataset.modelId, input.checked, input);
+    });
 
     // Requests
-    $("btn-req-refresh").addEventListener("click", loadRequests);
-    $("btn-req-clear-history").addEventListener("click", async () => {
-      try {
-        await api("/api/admin/requests/clear", { method: "POST" });
-        toast("历史请求记录已清空", "ok");
-        state.lastRequestsSig = "";
-        loadRequests();
-      } catch (err) {
-        toast(`清空记录失败: ${err.message}`, "err");
+    $("btn-req-refresh").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, () => loadRequests({ force: true }))
+    );
+    $("btn-req-clear-history").addEventListener("click", (e) => {
+      withBusy(
+        e.currentTarget,
+        async () => {
+          try {
+            await api("/api/admin/requests/clear", { method: "POST" });
+            toast("历史请求记录已清空", "ok");
+            state.lastRequestsSig = "";
+            await loadRequests({ force: true });
+          } catch (err) {
+            if (!err.isAuthError) toast(`清空记录失败: ${err.message}`, "err");
+          }
+        },
+        "清空中…"
+      );
+    });
+    $("cooldown-card-wrap").addEventListener("click", (e) => {
+      const btn = e.target.closest('[data-action="clear-cooldown"]');
+      if (btn) clearCooldown(btn);
+    });
+    $("quota-card-wrap").addEventListener("click", (e) => {
+      const btn = e.target.closest('[data-action="clear-free-quota"]');
+      if (btn) clearFreeQuota(btn);
+    });
+    $("recent-req-tbody").addEventListener("click", (e) => {
+      const row = e.target.closest('tr[data-action="open-req-detail"]');
+      if (row && row.dataset.reqId) {
+        openReqDetail(row.dataset.reqId);
       }
     });
 
     // Usage
-    $("btn-usage-refresh").addEventListener("click", loadUsage);
-    $("btn-usage-reset").addEventListener("click", async () => {
+    $("btn-usage-refresh").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, () => loadUsage({ force: true }))
+    );
+    $("btn-usage-reset").addEventListener("click", (e) => {
       if (!confirm("确定要清空所有历史用量统计吗？")) return;
-      try {
-        const res = await api("/api/admin/usage/reset", { method: "POST" });
-        renderUsage(res);
-        toast("用量统计已重置", "ok");
-      } catch (err) {
-        toast(`重置失败: ${err.message}`, "err");
-      }
+      withBusy(
+        e.currentTarget,
+        async () => {
+          try {
+            const res = await api("/api/admin/usage/reset", { method: "POST" });
+            renderUsage(res);
+            toast("用量统计已重置", "ok");
+          } catch (err) {
+            if (!err.isAuthError) toast(`重置失败: ${err.message}`, "err");
+          }
+        },
+        "重置中…"
+      );
     });
 
     // Config
-    $("btn-cfg-reload").addEventListener("click", loadConfigForm);
-    $("btn-cfg-save").addEventListener("click", saveConfigForm);
+    $("view-config").addEventListener("input", (e) => {
+      if (e.target.matches("input, select, textarea")) {
+        setConfigDirty(true);
+      }
+    });
+    $("view-config").addEventListener("change", (e) => {
+      if (e.target.matches("input, select, textarea")) {
+        setConfigDirty(true);
+      }
+    });
+    $("cfg-banner").addEventListener("click", (e) => {
+      const btn = e.target.closest('[data-action="restart-worker"]');
+      if (btn) restartWorker(btn);
+    });
+    $("btn-cfg-reload").addEventListener("click", (e) => {
+      if (state.configDirty && !confirm("当前有未保存的修改，确定还原为已保存的配置吗？")) {
+        return;
+      }
+      withBusy(e.currentTarget, () => loadConfigForm({ force: true, notifySuccess: true }), "还原中…");
+    });
+    $("btn-cfg-save").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, saveConfigForm, "保存中…")
+    );
+    const btnCfgToggleApiKey = $("btn-cfg-toggle-apikey");
+    if (btnCfgToggleApiKey) {
+      btnCfgToggleApiKey.addEventListener("click", () => {
+        const keyInput = $("cfg-apikey");
+        if (!keyInput) return;
+        const showing = keyInput.type === "text";
+        keyInput.type = showing ? "password" : "text";
+        btnCfgToggleApiKey.textContent = showing ? "显示" : "隐藏";
+      });
+    }
     const btnClearPwd = $("btn-clear-admin-pwd");
     if (btnClearPwd) {
       btnClearPwd.addEventListener("click", () => {
         state.clearAdminPassword = !state.clearAdminPassword;
         $("cfg-admin-pwd").value = "";
         btnClearPwd.textContent = state.clearAdminPassword ? "取消清除" : "清除密码";
-        toast(state.clearAdminPassword ? "点击“保存配置”后将清除管理密码" : "已取消清除管理密码", "warn");
+        setConfigDirty(true);
+        updateAdminPwdFieldState();
+        toast(
+          state.clearAdminPassword ? "点击“保存配置”后将清除管理密码" : "已取消清除管理密码",
+          "warn"
+        );
       });
     }
     $("cfg-admin-pwd").addEventListener("input", () => {
@@ -2044,12 +3394,14 @@ for chunk in stream:
         state.clearAdminPassword = false;
         if (btnClearPwd) btnClearPwd.textContent = "清除密码";
       }
+      updateAdminPwdFieldState();
     });
     $("btn-gen-key").addEventListener("click", () => {
       const rand = Array.from(crypto.getRandomValues(new Uint8Array(16)))
         .map((b) => b.toString(16).padStart(2, "0"))
         .join("");
       $("cfg-apikey").value = `sk-db-${rand}`;
+      setConfigDirty(true);
     });
 
     // Playground
@@ -2065,7 +3417,11 @@ for chunk in stream:
       $("pg-pane-img").style.display = "none";
       $("pg-pane-chat").style.display = "block";
     });
-    $("pg-mode-img").classList.add("btn-primary");
+
+    $("pg-ratio-override-banner").addEventListener("click", (e) => {
+      const btn = e.target.closest('[data-action="goto-tab"]');
+      if (btn && btn.dataset.tab) switchTab(btn.dataset.tab);
+    });
 
     $("pg-img-model").addEventListener("change", (e) => {
       $("pg-effort-wrap").style.display = e.target.value === "work" ? "flex" : "none";
@@ -2082,6 +3438,17 @@ for chunk in stream:
         if (state.drawAbort) state.drawAbort.abort();
       });
     }
+
+    // Delegated Lightbox clicks for gallery, chat markdown, and release notes
+    ["pg-img-result", "pg-chat-box", "ver-release-notes"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener("click", (e) => {
+        const img = e.target.closest('img[data-action="lightbox"]');
+        if (!img || img.closest("a")) return;
+        openLightbox(img.src, img.dataset.filename || "doubao.png");
+      });
+    });
 
     $("btn-pg-chat-send").addEventListener("click", runPlaygroundChat);
     const btnPgChatCancel = $("btn-pg-chat-cancel");
@@ -2110,7 +3477,10 @@ for chunk in stream:
     }
 
     // Request Detail Modal
-    const closeReqDetail = () => $("modal-req-detail").classList.remove("open");
+    const closeReqDetail = () => {
+      nextSeq("reqDetail");
+      closeModal("modal-req-detail");
+    };
     $("btn-req-detail-close").addEventListener("click", closeReqDetail);
     $("btn-req-detail-ok").addEventListener("click", closeReqDetail);
     $("modal-req-detail").addEventListener("click", (e) => {
@@ -2121,25 +3491,43 @@ for chunk in stream:
     });
 
     // Admin Auth Modal (LAN)
-    const submitAdminAuth = async () => {
-      const token = ($("admin-auth-input").value || "").trim();
-      if (!token) {
-        toast("请输入管理密码或 API Key", "warn");
-        return;
-      }
-      state.adminToken = token;
-      sessionStorage.setItem("db2api_admin_token", token);
-      try {
-        await api("/api/admin/overview");
-        $("admin-auth-input").value = "";
-        $("modal-admin-auth").classList.remove("open");
-        toast("管理鉴权通过", "ok");
-        pollOverview().then(() => refreshCurrentTab());
-      } catch (err) {
-        state.adminToken = "";
-        sessionStorage.removeItem("db2api_admin_token");
-        toast(`鉴权失败: ${err.message}`, "err");
-      }
+    const submitAdminAuth = () => {
+      const btn = $("btn-admin-auth-submit");
+      withBusy(
+        btn,
+        async () => {
+          const token = ($("admin-auth-input").value || "").trim();
+          if (!token) {
+            toast("请输入管理密码", "warn");
+            return;
+          }
+          state.adminToken = token;
+          sessionStorage.setItem("db2api_admin_token", token);
+          try {
+            const ov = await api("/api/admin/overview", { suppressAuthModal: true });
+            state.overview = ov;
+            syncOverviewApiKeyState(ov);
+            state.authBlocked = false;
+            $("admin-auth-input").value = "";
+            closeModal("modal-admin-auth");
+            toast("管理鉴权通过", "ok");
+            applyServerMeta(ov);
+            renderSidebar(ov);
+            if (state.activeTab !== "account" && state.activeTab !== "models") {
+              loadModels({ force: true });
+            }
+            switchTab(state.activeTab);
+            checkUpdates(false, true);
+            scheduleNextPoll();
+          } catch (err) {
+            state.adminToken = "";
+            sessionStorage.removeItem("db2api_admin_token");
+            toast(`鉴权失败: ${err.message}`, "err");
+            $("admin-auth-input").focus();
+          }
+        },
+        "验证中…"
+      );
     };
     $("btn-admin-auth-submit").addEventListener("click", submitAdminAuth);
     $("admin-auth-input").addEventListener("keydown", (e) => {
@@ -2148,7 +3536,6 @@ for chunk in stream:
     });
 
     // Lightbox & global Escape dismissal
-    const closeLightbox = () => $("modal-lightbox").classList.remove("open");
     $("lightbox-close").addEventListener("click", closeLightbox);
     $("modal-lightbox").addEventListener("click", (e) => {
       if (e.target === $("modal-lightbox")) closeLightbox();
@@ -2156,6 +3543,7 @@ for chunk in stream:
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       $("acc-dropdown").classList.remove("open");
+      setMobileSidebarOpen(false);
       if ($("modal-lightbox").classList.contains("open")) {
         closeLightbox();
       } else if ($("modal-req-detail").classList.contains("open")) {
@@ -2165,45 +3553,40 @@ for chunk in stream:
       }
     });
 
-    // Initial load & non-overlapping visibility-aware background polling
-    pollOverview().then(() => {
-      if (state.activeTab !== "account" && state.activeTab !== "models") {
-        loadModels();
-      }
-      switchTab(state.activeTab);
+    // Unload cleanup (object URLs + unsaved config guard)
+    window.addEventListener("pagehide", () => {
+      revokeGalleryObjectUrls();
+      disconnectLogStream(false);
+      stopPolling();
     });
-    if (state.activeTab !== "logs") {
-      pollLogs(false);
-    }
-    checkUpdates(false, true);
-
-    const runPollTick = async () => {
-      if (!document.hidden) {
-        const tasks = [pollOverview()];
-        if (state.activeTab === "logs" && !state.logStream) tasks.push(pollLogs(true));
-        if (state.activeTab === "requests") tasks.push(loadRequests());
-        if (state.activeTab === "account") tasks.push(loadAccount(false));
-        await Promise.allSettled(tasks);
+    window.addEventListener("beforeunload", (e) => {
+      revokeGalleryObjectUrls();
+      if (state.configDirty) {
+        e.preventDefault();
+        e.returnValue = "";
       }
-      state.pollTimer = setTimeout(runPollTick, 2400);
-    };
-    state.pollTimer = setTimeout(runPollTick, 2400);
+    });
 
+    // Visibility-aware polling & SSE management (no background timer idling)
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
-        disconnectLogStream();
+        stopPolling();
+        disconnectLogStream(false);
         return;
       }
-      pollOverview();
+      if (state.authBlocked) return;
+      state.logSseBackoffIdx = 0;
       if (state.activeTab === "logs") {
-        pollLogs(true);
-        connectLogStream();
-      } else if (state.activeTab === "requests") {
-        loadRequests();
-      } else if (state.activeTab === "account") {
-        loadAccount(false);
+        pollOverview();
+        pollLogs(true, { connectAfter: true });
+        scheduleNextPoll();
+      } else {
+        runPollTick();
       }
     });
+
+    // Startup: probe auth status BEFORE starting any business polls or SSE
+    bootstrapAuthAndStart();
   }
 
   document.addEventListener("DOMContentLoaded", init);

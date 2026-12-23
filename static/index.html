@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Doubao2API</title>
   <link rel="icon" type="image/x-icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261219b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261223" />
 </head>
 <body>
   <div class="app-shell">
     <!-- Left Sidebar -->
-    <aside class="sidebar">
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+    <aside class="sidebar" id="app-sidebar">
       <div class="brand-bar">
         <div class="brand-left">
           <span class="brand-logo" aria-hidden="true">
@@ -23,9 +24,20 @@
           <span class="brand-title">Doubao2API</span>
         </div>
         <div class="brand-actions">
-          <button class="icon-btn" id="btn-theme" title="切换深色 / 浅色外观">
-            <svg id="icon-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <button class="icon-btn" id="btn-theme" title="切换深色 / 浅色外观" aria-label="切换深色 / 浅色外观">
+            <svg id="icon-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+            <svg id="icon-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="display:none;">
+              <circle cx="12" cy="12" r="5"></circle>
+              <line x1="12" y1="1" x2="12" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="23"></line>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+              <line x1="1" y1="12" x2="3" y2="12"></line>
+              <line x1="21" y1="12" x2="23" y2="12"></line>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
             </svg>
           </button>
           <button class="icon-btn" id="btn-copy-console" title="复制本地控制台地址" aria-label="复制本地控制台地址">
@@ -113,6 +125,17 @@
 
     <!-- Right Main Area -->
     <main class="main-area">
+      <div class="mobile-topbar">
+        <button class="icon-btn" id="btn-mobile-menu" type="button" aria-label="展开导航菜单" aria-expanded="false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+        <span class="brand-title">Doubao2API</span>
+        <span class="status-text" id="mobile-status-text" style="margin-left:auto;font-size:12px;"></span>
+      </div>
 
       <!-- 1. 日志 -->
       <section class="view-pane" id="view-logs">
@@ -125,7 +148,7 @@
             <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
               <input type="checkbox" id="log-autoscroll" checked /> 自动滚到底部
             </label>
-            <button class="btn" id="btn-logs-clear">清空显示</button>
+            <button class="btn" id="btn-logs-clear">清空内存日志</button>
           </div>
         </header>
         <div class="page-body">
@@ -465,6 +488,7 @@
             <p class="page-subtitle">所有设置保存在项目目录的 config.json 中，随时可改</p>
           </div>
           <div class="header-actions">
+            <span class="badge badge-warn" id="cfg-dirty-badge" style="display:none;">有未保存修改</span>
             <button class="btn" id="btn-cfg-reload">还原已存配置</button>
             <button class="btn btn-primary" id="btn-cfg-save">保存配置</button>
           </div>
@@ -488,7 +512,8 @@
               <div class="field">
                 <label for="cfg-apikey">接口访问密钥 (API Key)</label>
                 <div style="display:flex;gap:6px;">
-                  <input class="input mono" style="flex:1;" id="cfg-apikey" placeholder="留空表示不校验密钥" />
+                  <input class="input mono" style="flex:1;" type="password" id="cfg-apikey" placeholder="留空表示不校验密钥" autocomplete="new-password" />
+                  <button class="btn btn-sm" type="button" id="btn-cfg-toggle-apikey" style="height:34px;">显示</button>
                   <button class="btn btn-sm" type="button" id="btn-gen-key" style="height:34px;">随机生成</button>
                 </div>
                 <span class="field-hint">设置后，调用 /v1/* 必须带 Authorization: Bearer 密钥</span>
@@ -498,6 +523,9 @@
                 <div style="display:flex;gap:6px;">
                   <input class="input mono" style="flex:1;" type="password" id="cfg-admin-pwd" placeholder="留空则管理界面仅限本机访问" autocomplete="new-password" />
                   <button class="btn btn-sm" type="button" id="btn-clear-admin-pwd" style="height:34px;display:none;">清除密码</button>
+                </div>
+                <div id="cfg-current-admin-pwd-wrap" style="display:none;margin-top:6px;">
+                  <input class="input mono" style="width:100%;" type="password" id="cfg-current-admin-pwd" placeholder="请输入当前管理密码以确认修改或清除" autocomplete="current-password" />
                 </div>
                 <span class="field-hint">监听 0.0.0.0 时保护 /api/admin/* 控制台接口；本机 127.0.0.1 访问免密（已设置时留空表示保持不变）</span>
               </div>
@@ -656,7 +684,7 @@
             <p class="page-subtitle">直接在界面里测试生图模型、画面比例切换与实时流式对话</p>
           </div>
           <div class="header-actions">
-            <button class="btn active" id="pg-mode-img">🎨 在线生图</button>
+            <button class="btn btn-primary" id="pg-mode-img">🎨 在线生图</button>
             <button class="btn" id="pg-mode-chat">💬 流式对话</button>
           </div>
         </header>
@@ -700,6 +728,7 @@
                       <option value="1">1 张</option>
                       <option value="2">2 张</option>
                       <option value="3">3 张</option>
+                      <option value="4">4 张</option>
                     </select>
                   </div>
                 </div>
@@ -832,10 +861,10 @@
 
   <!-- Cookie Import Modal -->
   <div class="modal-backdrop" id="modal-import">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-import-title">
       <div class="modal-header">
-        <span>手动粘贴导入豆包 Cookie</span>
-        <button class="ghost-icon-btn" id="btn-import-close">✕</button>
+        <span id="modal-import-title">手动粘贴导入豆包 Cookie</span>
+        <button class="ghost-icon-btn" id="btn-import-close" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
         <p class="muted" style="margin-top:0;font-size:12.5px;line-height:1.55;">
@@ -852,7 +881,7 @@
 
   <!-- Request Detail Modal -->
   <div class="modal-backdrop" id="modal-req-detail">
-    <div class="modal" style="max-width:660px;">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="req-detail-title" style="max-width:660px;">
       <div class="modal-header">
         <span id="req-detail-title">请求详情</span>
         <button class="ghost-icon-btn" id="btn-req-detail-close" aria-label="关闭">✕</button>
@@ -867,15 +896,15 @@
 
   <!-- Admin Auth Modal (for LAN access) -->
   <div class="modal-backdrop" id="modal-admin-auth">
-    <div class="modal" style="max-width:440px;">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-admin-auth-title" style="max-width:440px;">
       <div class="modal-header">
-        <span>局域网管理鉴权</span>
+        <span id="modal-admin-auth-title">局域网管理鉴权</span>
       </div>
       <div class="modal-body">
-        <p class="muted" style="margin-top:0;font-size:12.5px;line-height:1.55;">
-          当前正在通过非本机地址访问控制台，请输入在“服务配置”中设置的管理密码（未设置管理密码时可输入 API Key）：
+        <p class="muted" id="admin-auth-desc" style="margin-top:0;font-size:12.5px;line-height:1.55;">
+          当前正在通过非本机地址访问控制台，请输入在“服务配置”中设置的管理密码：
         </p>
-        <input class="input mono" type="password" id="admin-auth-input" style="width:100%;" placeholder="请输入管理密码或 API Key" />
+        <input class="input mono" type="password" id="admin-auth-input" style="width:100%;" placeholder="请输入管理密码" autocomplete="current-password" />
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-admin-auth-submit">验证并进入</button>
@@ -885,8 +914,8 @@
 
   <!-- Image Lightbox -->
   <div class="modal-backdrop" id="modal-lightbox">
-    <div style="max-width:92vw;max-height:92vh;display:flex;flex-direction:column;align-items:center;gap:10px;">
-      <img id="lightbox-img" src="" alt="preview" style="max-width:90vw;max-height:84vh;border-radius:8px;box-shadow:var(--shadow-md);" />
+    <div role="dialog" aria-modal="true" aria-label="图片放大预览" style="max-width:92vw;max-height:92vh;display:flex;flex-direction:column;align-items:center;gap:10px;">
+      <img id="lightbox-img" alt="preview" style="max-width:90vw;max-height:84vh;border-radius:8px;box-shadow:var(--shadow-md);" />
       <div style="display:flex;gap:10px;">
         <a class="btn btn-primary" id="lightbox-download" download="doubao.png">下载原图</a>
         <button class="btn" id="lightbox-close">关闭预览</button>
@@ -896,6 +925,6 @@
 
   <div class="toast-stack" id="toast-stack"></div>
 
-  <script src="/static/app.js?v=20261219b"></script>
+  <script src="/static/app.js?v=20261223"></script>
 </body>
 </html>
