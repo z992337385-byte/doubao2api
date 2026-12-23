@@ -6,21 +6,35 @@ config.json
 .env
 .env.*
 
+# Virtual environments
+.venv/
+venv/
+
 # Runtime / browser / cache / build outputs
 camoufox/
 data/
 logs/
 dist/
+build/
 scratch/
 __pycache__/
 *.py[cod]
 *$py.class
 *.log
+*.exe
+*.zip
+*.lnk
 
-# Local backups
+# Test / lint / typecheck caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local backups & corrupted files
 backup_before_ui_*/
 *.bak
 *.bak-*
+*.corrupt*
 *.orig
 *.tmp
 .mcp-trash/
